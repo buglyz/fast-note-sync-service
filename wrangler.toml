@@ -1,0 +1,60 @@
+name = "fast-note-sync-service"
+main = "src/index.ts"
+compatibility_date = "2025-04-01"
+compatibility_flags = ["nodejs_compat"]
+
+# 预编译 WebGUI 与分享页静态资源（直接复用原版 frontend/）
+[assets]
+directory = "./public"
+binding = "ASSETS"
+run_worker_first = ["/", "/webgui", "/webgui/*", "/share/*", "/api/*", "/attachments/*", "/oauth/*"]
+
+# Cloudflare D1 数据库（兼容原版 SQLite 表结构 + FTS5 全文搜索）
+[[d1_databases]]
+binding = "DB"
+database_name = "fast-note-sync-db"
+database_id = "2908a7de-a1df-4e9b-b684-50c4f0be9b15"
+migrations_dir = "migrations"
+
+# Cloudflare R2 对象存储（附件二进制、分片临时缓存、备份归档）
+[[r2_buckets]]
+binding = "BUCKET"
+bucket_name = "fast-note-sync-bucket"
+
+# Cloudflare Durable Object（WebSocket 实时同步中心、多设备广播、在线客户端状态）
+[[durable_objects.bindings]]
+name = "SYNC_HUB"
+class_name = "SyncHubDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["SyncHubDO"]
+
+# 定时清理与计划备份任务（可选；Workers Free 全账号限 5 个 Cron Trigger，如有空余配额可取消注释启用）
+# [triggers]
+# crons = ["*/10 * * * *"]
+
+[vars]
+RUN_MODE = "release"
+TOKEN_EXPIRY = "365d"
+SHARE_TOKEN_EXPIRY = "30d"
+WEBGUI_LOGIN_TOKEN_EXPIRY = "7d"
+WEBGUI_LOGIN_TOKEN_BIND_IP = "false"
+REGISTER_IS_ENABLE = "true"
+PASSWORD_LOGIN_IS_ENABLE = "true"
+ADMIN_UID = "0"
+SOFT_DELETE_RETENTION_TIME = "90d"
+SYNC_LOG_RETENTION_TIME = "30d"
+HISTORY_KEEP_VERSIONS = "100"
+FILE_CHUNK_SIZE = "512KB"
+SYNC_UP_CHUNK_NUM = "100"
+SYNC_DOWN_CHUNK_NUM = "200"
+PIPELINE_WINDOW_UP = "8"
+PIPELINE_WINDOW_DOWN = "4"
+EXT_API_URL = ""
+SHARE_BASE_URL = ""
+CORS_ALLOWED_ORIGINS = ""
+SHORT_LINK_BASE_URL = "https://sink.cool"
+SHORT_LINK_API_KEY = "SinkCool"
+SHORT_LINK_PASSWORD = ""
+SHORT_LINK_CLOAKING = "false"

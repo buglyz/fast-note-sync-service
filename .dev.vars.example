@@ -1,0 +1,6 @@
+# 本地 wrangler dev 可覆盖以下敏感配置（生产请使用 `wrangler secret put`）
+AUTH_TOKEN_KEY=change-this-to-a-strong-random-secret
+SHARE_TOKEN_KEY=change-this-share-secret
+MACHINE_ID=my-unique-fns-instance-id
+ADMIN_UID=0
+REGISTER_IS_ENABLE=true
