@@ -58,7 +58,14 @@ export function createAdminBackupGitRoutes(): Hono<{ Bindings: Env; Variables: A
   });
 
   router.get("/version/probe", userAuthMiddleware, (c) => {
-    return respond(c, Codes.Success.withData({ github: 0, cnb: 0, recommended: "github" }));
+    return respond(
+      c,
+      Codes.Success.withData({
+        github: { ok: true, latencyMs: 0 },
+        cnb: { ok: true, latencyMs: 0 },
+        recommended: "github",
+      })
+    );
   });
 
   router.get("/support", (c) => {
@@ -134,13 +141,34 @@ export function createAdminBackupGitRoutes(): Hono<{ Bindings: Env; Variables: A
         shareTokenKey: cfg.security.shareTokenKey,
         shareTokenExpiry: cfg.security.shareTokenExpiry,
         pullSource: cfg.app.pullSource,
+        pullReleaseChannel: cfg.app.pullReleaseChannel,
         webguiLoginTokenExpiry: cfg.security.webguiLoginTokenExpiry,
         webguiLoginTokenBindIp: cfg.security.webguiLoginTokenBindIp,
+        customResponseHeaders: cfg.server.customResponseHeaders,
         defaultPageSize: cfg.app.defaultPageSize,
         maxPageSize: cfg.app.maxPageSize,
+        defaultContextTimeout: 30,
+        tempPath: "/tmp",
+        isReturnSussess: cfg.app.isReturnSuccess,
         syncLogRetentionTime: cfg.app.syncLogRetentionTime,
         downloadSessionTimeout: cfg.app.downloadSessionTimeout,
+        workerPoolMaxWorkers: 1,
+        workerPoolQueueSize: 100,
+        writeQueueCapacity: 100,
+        writeQueueTimeout: "30s",
+        writeQueueIdleTime: "10m",
+        wsReadMaxPayloadSize: "32MB",
+        wsWriteMaxPayloadSize: "32MB",
+        wsParallelEnabled: true,
+        wsParallelGolimit: 8,
+        wsCheckUtf8Enabled: false,
+        wsCompressionEnabled: false,
+        wsCompressionLevel: 1,
+        wsCompressionThreshold: 512,
         ftsBleveEnabled: cfg.app.ftsEnabled,
+        ftsBleveStoreRaw: cfg.app.ftsStoreRaw,
+        gitName: cfg.app.gitName,
+        gitEmail: cfg.app.gitEmail,
         pipelineWindowUp: cfg.app.pipelineWindowUp,
         pipelineWindowDown: cfg.app.pipelineWindowDown,
       })
@@ -156,7 +184,27 @@ export function createAdminBackupGitRoutes(): Hono<{ Bindings: Env; Variables: A
 
   router.get("/admin/config/user_database", userAuthMiddleware, requireWebGUIMiddleware, (c) => {
     if (!isAdminUser(c)) return respond(c, Codes.ErrorUserIsNotAdmin);
-    return respond(c, Codes.Success.withData({ type: "sqlite", path: "cloudflare-d1" }));
+    return respond(
+      c,
+      Codes.Success.withData({
+        type: "sqlite",
+        path: "cloudflare-d1",
+        userName: "",
+        password: "",
+        host: "",
+        port: 0,
+        name: "fast-note-sync-db",
+        sslMode: "",
+        schema: "",
+        maxIdleConns: 0,
+        maxOpenConns: 0,
+        connMaxLifetime: "",
+        connMaxIdleTime: "",
+        maxWriteConcurrency: 1,
+        charset: "utf8mb4",
+        parseTime: true,
+      })
+    );
   });
 
   router.post("/admin/config/user_database", userAuthMiddleware, requireWebGUIMiddleware, (c) => {
@@ -187,11 +235,59 @@ export function createAdminBackupGitRoutes(): Hono<{ Bindings: Env; Variables: A
       Codes.Success.withData({
         startTime: nowIso,
         uptime: 0,
-        runtimeStatus: { numGoroutine: 1, memAlloc: 0, memTotal: 0, memSys: 0 },
-        cpu: { modelName: "Cloudflare Workers Edge", physicalCores: 1, logicalCores: 1, percent: [0] },
-        memory: { total: 134217728, available: 134217728, used: 0, usedPercent: 0 },
-        host: { hostname: "cloudflare-edge", os: "workers", osPretty: "Cloudflare Workers", platform: "edge", arch: "v8", currentTime: nowIso, timezone: "UTC", timezoneOffset: 0 },
-        process: { pid: 1, ppid: 0, name: "fast-note-sync-cf", cpuPercent: 0, memoryPercent: 0 },
+        runtimeStatus: {
+          numGoroutine: 1,
+          memAlloc: 0,
+          memTotal: 0,
+          memSys: 0,
+          heapSys: 0,
+          heapIdle: 0,
+          heapInuse: 0,
+          heapReleased: 0,
+          stackSys: 0,
+          mSpanSys: 0,
+          mCacheSys: 0,
+          buckHashSys: 0,
+          gcSys: 0,
+          otherSys: 0,
+          nextGc: 0,
+          numGc: 0,
+        },
+        cpu: {
+          modelName: "Cloudflare Workers Edge",
+          physicalCores: 1,
+          logicalCores: 1,
+          percent: [0],
+          loadAvg: { load1: 0, load5: 0, load15: 0 },
+        },
+        memory: {
+          total: 134217728,
+          available: 134217728,
+          used: 0,
+          usedPercent: 0,
+          swapTotal: 0,
+          swapUsed: 0,
+          swapUsedPercent: 0,
+        },
+        host: {
+          hostname: "cloudflare-edge",
+          os: "workers",
+          osPretty: "Cloudflare Workers",
+          platform: "edge",
+          arch: "v8",
+          kernelVersion: "workerd",
+          uptime: 0,
+          currentTime: nowIso,
+          timezone: "UTC",
+          timezoneOffset: 0,
+        },
+        process: {
+          pid: 1,
+          ppid: 0,
+          name: "fast-note-sync-cf",
+          cpuPercent: 0,
+          memoryPercent: 0,
+        },
       })
     );
   });
@@ -202,8 +298,11 @@ export function createAdminBackupGitRoutes(): Hono<{ Bindings: Env; Variables: A
   // ---------- 管理员用户管理 ----------
   router.get("/admin/users/list", userAuthMiddleware, requireWebGUIMiddleware, async (c) => {
     if (!isAdminUser(c)) return respond(c, Codes.ErrorUserIsNotAdmin);
-    const list = await new UserService(c.env, c.get("config")).listAllUsers();
-    return respond(c, Codes.Success.withData(list));
+    const { page, pageSize } = parsePageParams(c);
+    const allUsers = await new UserService(c.env, c.get("config")).listAllUsers();
+    const start = (page - 1) * pageSize;
+    const paged = allUsers.slice(start, start + pageSize);
+    return respondList(c, Codes.Success, paged, allUsers.length, page, pageSize);
   });
 
   router.post("/admin/users/create", userAuthMiddleware, requireWebGUIMiddleware, async (c) => {
@@ -295,7 +394,8 @@ export function createAdminBackupGitRoutes(): Hono<{ Bindings: Env; Variables: A
   });
 
   router.delete("/storage", userAuthMiddleware, requireWebGUIMiddleware, async (c) => {
-    const id = toNum(c.req.query("id"), 0);
+    const body = await parseBodyOrQuery<Record<string, unknown>>(c);
+    const id = toNum(body.id, 0);
     if (id <= 0) return respond(c, Codes.ErrorInvalidParams);
     try {
       await new StorageService(c.env, c.get("config")).delete(c.get("user")!.uid, id);
@@ -334,7 +434,8 @@ export function createAdminBackupGitRoutes(): Hono<{ Bindings: Env; Variables: A
   });
 
   router.delete("/backup/config", userAuthMiddleware, requireWebGUIMiddleware, async (c) => {
-    const id = toNum(c.req.query("id"), 0);
+    const body = await parseBodyOrQuery<Record<string, unknown>>(c);
+    const id = toNum(body.id, 0);
     if (id <= 0) return respond(c, Codes.ErrorInvalidParams);
     await new BackupService(c.env, c.get("config")).deleteConfig(c.get("user")!.uid, id);
     return respond(c, Codes.SuccessDelete);
@@ -393,7 +494,8 @@ export function createAdminBackupGitRoutes(): Hono<{ Bindings: Env; Variables: A
   });
 
   router.delete("/git-sync/config", userAuthMiddleware, requireWebGUIMiddleware, async (c) => {
-    const id = toNum(c.req.query("id"), 0);
+    const body = await parseBodyOrQuery<Record<string, unknown>>(c);
+    const id = toNum(body.id, 0);
     if (id <= 0) return respond(c, Codes.ErrorInvalidParams);
     await new GitSyncService(c.env, c.get("config")).deleteConfig(c.get("user")!.uid, id);
     return respond(c, Codes.SuccessDelete);
@@ -439,7 +541,14 @@ export function createAdminBackupGitRoutes(): Hono<{ Bindings: Env; Variables: A
       page,
       pageSize
     );
-    return respondList(c, Codes.Success, res.list, res.pager.totalRows, res.pager.page, res.pager.pageSize);
+    return respond(
+      c,
+      Codes.Success.withData({
+        list: res.list,
+        total: res.pager.totalRows,
+        pager: res.pager,
+      })
+    );
   });
 
   return router;

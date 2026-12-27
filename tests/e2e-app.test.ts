@@ -437,4 +437,97 @@ describe("全链路端到端兼容性测试（REST API + 分享 + MCP + WebSocke
     expect(sentText.some((m) => m.action === "FolderSyncEnd")).toBe(true);
     expect(sentText.some((m) => m.action === "SettingSyncEnd")).toBe(true);
   });
+
+  it("回归验证 WebGUI 系统设置接口、分享路径数组格式与 JSON Body 删除笔记库", async () => {
+    const { env } = createMockEnv();
+    const app = createApp();
+    const req = (path: string, init?: RequestInit) =>
+      app.fetch(new Request(`https://sync.example.com${path}`, init), env);
+
+    // 注册 WebGUI 用户（使用与预编译前端一致的 X-Client: WebGui）
+    const regJson = (await (
+      await req("/api/user/register", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Client": "WebGui" },
+        body: JSON.stringify({
+          email: "admin@example.com",
+          username: "admin1",
+          password: "password123",
+          confirmPassword: "password123",
+        }),
+      })
+    ).json()) as { code: number; data: { uid: number; token: string } };
+    expect(regJson.code).toBe(2);
+
+    const webHeaders = {
+      Authorization: `Bearer ${regJson.data.token}`,
+      "Content-Type": "application/json",
+      "X-Client": "WebGui",
+    };
+
+    // 1. 设置当前用户为管理员并校验系统设置所需全部接口字段
+    const setAdmin = (await (
+      await req("/api/admin/config", {
+        method: "POST",
+        headers: webHeaders,
+        body: JSON.stringify({ adminUid: regJson.data.uid }),
+      })
+    ).json()) as { code: number };
+    expect(setAdmin.code).toBe(3);
+
+    const sysInfo = (await (await req("/api/admin/systeminfo", { headers: webHeaders })).json()) as {
+      code: number;
+      data: {
+        cpu: { loadAvg: { load1: number; load5: number; load15: number } };
+        runtimeStatus: { numGc: number };
+        host: { kernelVersion: string };
+      };
+    };
+    expect(sysInfo.code).toBe(1);
+    expect(typeof sysInfo.data.cpu.loadAvg.load1).toBe("number");
+    expect(typeof sysInfo.data.cpu.loadAvg.load5).toBe("number");
+    expect(typeof sysInfo.data.cpu.loadAvg.load15).toBe("number");
+    expect(typeof sysInfo.data.runtimeStatus.numGc).toBe("number");
+    expect(typeof sysInfo.data.host.kernelVersion).toBe("string");
+
+    const usersList = (await (
+      await req("/api/admin/users/list?page=1&pageSize=3", { headers: webHeaders })
+    ).json()) as { code: number; data: { list: unknown[]; pager: { totalRows: number } } };
+    expect(usersList.code).toBe(1);
+    expect(Array.isArray(usersList.data.list)).toBe(true);
+    expect(usersList.data.pager.totalRows).toBe(1);
+
+    const probe = (await (await req("/api/version/probe", { headers: webHeaders })).json()) as {
+      code: number;
+      data: { github: { ok: boolean; latencyMs: number }; cnb: { ok: boolean; latencyMs: number }; recommended: string };
+    };
+    expect(probe.code).toBe(1);
+    expect(probe.data.github.ok).toBe(true);
+    expect(typeof probe.data.github.latencyMs).toBe("number");
+
+    // 2. 创建笔记库 -> 校验 /api/notes/share-paths 返回纯数组 -> JSON Body 删除笔记库
+    const createVault = (await (
+      await req("/api/vault", {
+        method: "POST",
+        headers: webHeaders,
+        body: JSON.stringify({ vault: "DelVault" }),
+      })
+    ).json()) as { code: number; data: { id: number } };
+    expect(createVault.code).toBe(2);
+
+    const sharePaths = (await (
+      await req("/api/notes/share-paths?vault=DelVault", { headers: webHeaders })
+    ).json()) as { code: number; data: unknown };
+    expect(sharePaths.code).toBe(1);
+    expect(Array.isArray(sharePaths.data)).toBe(true);
+
+    const delVault = (await (
+      await req("/api/vault", {
+        method: "DELETE",
+        headers: webHeaders,
+        body: JSON.stringify({ id: createVault.data.id }),
+      })
+    ).json()) as { code: number };
+    expect(delVault.code).toBe(4);
+  });
 });

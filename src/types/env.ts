@@ -47,6 +47,7 @@ export interface AppConfig {
     extApiUrl: string;
     shareBaseUrl: string;
     corsAllowedOrigins: string[];
+    customResponseHeaders: Record<string, string>;
   };
   app: {
     defaultPageSize: number;
@@ -64,7 +65,11 @@ export interface AppConfig {
     pipelineWindowUp: number;
     pipelineWindowDown: number;
     ftsEnabled: boolean;
+    ftsStoreRaw: boolean;
     pullSource: string;
+    pullReleaseChannel: string;
+    gitName: string;
+    gitEmail: string;
   };
   security: {
     authTokenKey: string;
@@ -154,6 +159,7 @@ export function buildConfigFromEnv(env: Env): AppConfig {
       extApiUrl: env.EXT_API_URL ?? "",
       shareBaseUrl: env.SHARE_BASE_URL ?? "",
       corsAllowedOrigins,
+      customResponseHeaders: {},
     },
     app: {
       defaultPageSize: 10,
@@ -171,7 +177,11 @@ export function buildConfigFromEnv(env: Env): AppConfig {
       pipelineWindowUp: parseIntSafe(env.PIPELINE_WINDOW_UP, 8),
       pipelineWindowDown: parseIntSafe(env.PIPELINE_WINDOW_DOWN, 4),
       ftsEnabled: true,
+      ftsStoreRaw: false,
       pullSource: "github",
+      pullReleaseChannel: "stable",
+      gitName: "FastNoteSync",
+      gitEmail: "sync@fastnotesync.local",
     },
     security: {
       authTokenKey: env.AUTH_TOKEN_KEY || "fast-note-sync-Auth-Token",
@@ -230,11 +240,24 @@ export async function loadRuntimeConfig(env: Env): Promise<AppConfig> {
       softDeleteRetentionTime: string;
       syncLogRetentionTime: string;
       historyKeepVersions: number;
+      historySaveDelay: string;
+      uploadSessionTimeout: string;
+      downloadSessionTimeout: string;
+      defaultPageSize: number;
+      maxPageSize: number;
+      isReturnSussess: boolean;
       fileChunkSize: string;
       syncUpChunkNum: number;
       syncDownChunkNum: number;
       pipelineWindowUp: number;
       pipelineWindowDown: number;
+      ftsBleveEnabled: boolean;
+      ftsBleveStoreRaw: boolean;
+      pullSource: string;
+      pullReleaseChannel: string;
+      gitName: string;
+      gitEmail: string;
+      customResponseHeaders: Record<string, string>;
       authTokenKey: string;
       tokenExpiry: string;
       shareTokenKey: string;
@@ -262,11 +285,26 @@ export async function loadRuntimeConfig(env: Env): Promise<AppConfig> {
     if (overrides.softDeleteRetentionTime !== undefined) base.app.softDeleteRetentionTime = overrides.softDeleteRetentionTime;
     if (overrides.syncLogRetentionTime !== undefined) base.app.syncLogRetentionTime = overrides.syncLogRetentionTime;
     if (overrides.historyKeepVersions !== undefined) base.app.historyKeepVersions = overrides.historyKeepVersions;
+    if (overrides.historySaveDelay !== undefined) base.app.historySaveDelay = overrides.historySaveDelay;
+    if (overrides.uploadSessionTimeout !== undefined) base.app.uploadSessionTimeout = overrides.uploadSessionTimeout;
+    if (overrides.downloadSessionTimeout !== undefined) base.app.downloadSessionTimeout = overrides.downloadSessionTimeout;
+    if (overrides.defaultPageSize !== undefined) base.app.defaultPageSize = overrides.defaultPageSize;
+    if (overrides.maxPageSize !== undefined) base.app.maxPageSize = overrides.maxPageSize;
+    if (overrides.isReturnSussess !== undefined) base.app.isReturnSuccess = overrides.isReturnSussess;
     if (overrides.fileChunkSize !== undefined) base.app.fileChunkSize = overrides.fileChunkSize;
     if (overrides.syncUpChunkNum !== undefined) base.app.syncUpChunkNum = overrides.syncUpChunkNum;
     if (overrides.syncDownChunkNum !== undefined) base.app.syncDownChunkNum = overrides.syncDownChunkNum;
     if (overrides.pipelineWindowUp !== undefined) base.app.pipelineWindowUp = overrides.pipelineWindowUp;
     if (overrides.pipelineWindowDown !== undefined) base.app.pipelineWindowDown = overrides.pipelineWindowDown;
+    if (overrides.ftsBleveEnabled !== undefined) base.app.ftsEnabled = overrides.ftsBleveEnabled;
+    if (overrides.ftsBleveStoreRaw !== undefined) base.app.ftsStoreRaw = overrides.ftsBleveStoreRaw;
+    if (overrides.pullSource !== undefined) base.app.pullSource = overrides.pullSource;
+    if (overrides.pullReleaseChannel !== undefined) base.app.pullReleaseChannel = overrides.pullReleaseChannel;
+    if (overrides.gitName !== undefined) base.app.gitName = overrides.gitName;
+    if (overrides.gitEmail !== undefined) base.app.gitEmail = overrides.gitEmail;
+    if (overrides.customResponseHeaders && typeof overrides.customResponseHeaders === "object") {
+      base.server.customResponseHeaders = overrides.customResponseHeaders;
+    }
     if (overrides.authTokenKey !== undefined && overrides.authTokenKey !== "") base.security.authTokenKey = overrides.authTokenKey;
     if (overrides.tokenExpiry !== undefined) base.security.tokenExpiry = overrides.tokenExpiry;
     if (overrides.shareTokenKey !== undefined && overrides.shareTokenKey !== "") base.security.shareTokenKey = overrides.shareTokenKey;

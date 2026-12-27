@@ -92,31 +92,39 @@ export function isAdminUser(c: AppContext): boolean {
   return adminUid === 0 || user.uid === adminUid;
 }
 
-/** 兼容 JSON body 与 form-urlencoded / query 参数解析 */
+/** 兼容 Query + JSON body / form-urlencoded / multipart 参数合并解析（对齐 Gin BindAndValid） */
 export async function parseBodyOrQuery<T extends Record<string, unknown>>(c: AppContext): Promise<T> {
+  const merged: Record<string, unknown> = {};
+  const url = new URL(c.req.url);
+  for (const [k, v] of url.searchParams.entries()) {
+    merged[k] = v;
+  }
+
   const contentType = (c.req.header("Content-Type") || "").toLowerCase();
   if (contentType.includes("application/json")) {
     try {
-      const json = await c.req.json();
-      if (json && typeof json === "object") return json as T;
+      const text = await c.req.text();
+      if (text.trim()) {
+        const json = JSON.parse(text);
+        if (json && typeof json === "object" && !Array.isArray(json)) {
+          Object.assign(merged, json as Record<string, unknown>);
+        }
+      }
     } catch {
-      return {} as T;
+      // 忽略空或非法 JSON body，保留 query 参数
     }
-  }
-  if (contentType.includes("application/x-www-form-urlencoded") || contentType.includes("multipart/form-data")) {
+  } else if (
+    contentType.includes("application/x-www-form-urlencoded") ||
+    contentType.includes("multipart/form-data")
+  ) {
     try {
       const form = await c.req.parseBody();
-      return form as unknown as T;
+      Object.assign(merged, form as Record<string, unknown>);
     } catch {
-      return {} as T;
+      // 忽略空表单 body，保留 query 参数
     }
   }
-  const queryObj: Record<string, unknown> = {};
-  const url = new URL(c.req.url);
-  for (const [k, v] of url.searchParams.entries()) {
-    queryObj[k] = v;
-  }
-  return queryObj as T;
+  return merged as T;
 }
 
 export function toBool(v: unknown): boolean {

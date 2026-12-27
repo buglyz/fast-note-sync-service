@@ -44,7 +44,8 @@ export function createVaultFolderRoutes(): Hono<{ Bindings: Env; Variables: AppV
 
   router.delete("/vault", userAuthMiddleware, requireWebGUIMiddleware, async (c) => {
     const user = c.get("user")!;
-    const id = toNum(c.req.query("id"), 0);
+    const body = await parseBodyOrQuery<Record<string, unknown>>(c);
+    const id = toNum(body.id, 0);
     if (id <= 0) return respond(c, Codes.ErrorInvalidParams);
     try {
       await new VaultService(c.env).delete(user.uid, id);
@@ -121,9 +122,10 @@ export function createVaultFolderRoutes(): Hono<{ Bindings: Env; Variables: AppV
 
   router.delete("/folder", userAuthMiddleware, async (c) => {
     const user = c.get("user")!;
-    const vault = c.req.query("vault") || "";
-    const path = c.req.query("path") || "";
-    const pathHash = c.req.query("pathHash") || "";
+    const body = await parseBodyOrQuery<Record<string, unknown>>(c);
+    const vault = String(body.vault ?? "");
+    const path = String(body.path ?? "");
+    const pathHash = String(body.pathHash ?? "");
     if (!vault || (!path && !pathHash)) return respond(c, Codes.ErrorInvalidParams);
     try {
       const folder = await new FolderService(c.env, getClientMeta(c)).delete(user.uid, {

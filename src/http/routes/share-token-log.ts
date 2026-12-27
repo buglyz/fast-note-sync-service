@@ -216,7 +216,7 @@ export function createShareTokenLogRoutes(): Hono<{ Bindings: Env; Variables: Ap
     const user = c.get("user")!;
     const vault = c.req.query("vault") || "";
     const paths = await new ShareService(c.env, c.get("config")).listSharedNotePaths(user.uid, vault);
-    return respond(c, Codes.Success.withData({ paths }));
+    return respond(c, Codes.Success.withData(paths));
   });
 
   // ---------- 令牌管理（仅限 WebGUI） ----------
