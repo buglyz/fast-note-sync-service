@@ -1,4 +1,6 @@
+import { encodeBasicAuth, encodeRfc3986 } from "./encoding";
 import { bytesToHex, sha256Hex } from "./hash";
+import { assertSafeExternalUrl, fetchWithTimeout, validateR2AccountId } from "./security";
 
 export interface RemoteStorageConfig {
   type: string; // "s3" | "aws-s3" | "r2" | "cloudflare-r2" | "oss" | "aliyun-oss" | "minio" | "webdav"
@@ -24,7 +26,7 @@ function encodeS3Path(key: string): string {
   return key
     .split("/")
     .filter((s) => s.length > 0)
-    .map((s) => encodeURIComponent(s))
+    .map((s) => encodeRfc3986(s))
     .join("/");
 }
 
@@ -38,9 +40,20 @@ function buildS3Url(cfg: RemoteStorageConfig, objectKey: string): { url: URL; re
   let base = cfg.endpoint.trim();
 
   if ((t === "r2" || t === "cloudflare-r2") && !base && cfg.accountId) {
-    base = `https://${cfg.accountId}.r2.cloudflarestorage.com`;
+    const accountId = cfg.accountId.trim();
+    if (!validateR2AccountId(accountId)) {
+      throw new Error("Invalid Cloudflare R2 accountId");
+    }
+    base = `https://${accountId}.r2.cloudflarestorage.com`;
   } else if ((t === "s3" || t === "aws-s3") && !base) {
-    base = `https://s3.${cfg.region || "us-east-1"}.amazonaws.com`;
+    const safeRegion = (cfg.region || "us-east-1").trim();
+    if (!/^[a-z0-9-]+$/i.test(safeRegion)) {
+      throw new Error("Invalid S3 region");
+    }
+    base = `https://s3.${safeRegion}.amazonaws.com`;
+  }
+  if (!base) {
+    throw new Error("Storage endpoint is required");
   }
   if (!/^https?:\/\//i.test(base)) {
     base = `https://${base}`;
@@ -48,9 +61,13 @@ function buildS3Url(cfg: RemoteStorageConfig, objectKey: string): { url: URL; re
   base = base.replace(/\/+$/, "");
 
   const bucket = cfg.bucketName.trim();
-  const fullUrl = new URL(
-    bucket ? `${base}/${encodeURIComponent(bucket)}/${cleanKey}` : `${base}/${cleanKey}`
-  );
+  const fullUrlStr = bucket
+    ? `${base}/${encodeRfc3986(bucket)}/${cleanKey}`
+    : `${base}/${cleanKey}`;
+  const fullUrl = assertSafeExternalUrl(fullUrlStr, {
+    allowHttp: true,
+    fieldName: "storage endpoint",
+  });
   const region = cfg.region || (t.includes("r2") ? "auto" : "us-east-1");
   return { url: fullUrl, region };
 }
@@ -103,7 +120,13 @@ async function signedS3Request(
     headers["Content-Type"] = contentType;
   }
 
-  return fetch(url.toString(), { method, headers, body: method === "PUT" ? body : undefined });
+  return fetchWithTimeout(url.toString(), {
+    method,
+    headers,
+    body: method === "PUT" ? body : undefined,
+    timeoutMs: method === "PUT" ? 30_000 : 15_000,
+    blockRedirects: true,
+  });
 }
 
 async function webdavRequest(
@@ -114,16 +137,22 @@ async function webdavRequest(
   contentType = "application/octet-stream"
 ): Promise<Response> {
   let base = cfg.endpoint.trim().replace(/\/+$/, "");
+  if (!base) {
+    throw new Error("WebDAV endpoint is required");
+  }
   if (!/^https?:\/\//i.test(base)) base = `https://${base}`;
   const fullPath = [cfg.customPath.replace(/^\/+|\/+$/g, ""), relPath.replace(/^\/+/, "")]
     .filter(Boolean)
     .map((p) => encodeS3Path(p))
     .join("/");
-  const targetUrl = fullPath ? `${base}/${fullPath}` : `${base}/`;
+  const targetUrl = assertSafeExternalUrl(fullPath ? `${base}/${fullPath}` : `${base}/`, {
+    allowHttp: true,
+    fieldName: "WebDAV endpoint",
+  });
 
   const headers: Record<string, string> = {};
   if (cfg.user || cfg.password) {
-    headers.Authorization = `Basic ${btoa(`${cfg.user}:${cfg.password}`)}`;
+    headers.Authorization = encodeBasicAuth(cfg.user, cfg.password);
   }
   if (method === "PUT") {
     headers["Content-Type"] = contentType;
@@ -132,10 +161,12 @@ async function webdavRequest(
     headers.Depth = "0";
   }
 
-  return fetch(targetUrl, {
+  return fetchWithTimeout(targetUrl.toString(), {
     method,
     headers,
     body: method === "PUT" ? body : undefined,
+    timeoutMs: method === "PUT" ? 30_000 : 15_000,
+    blockRedirects: true,
   });
 }
 

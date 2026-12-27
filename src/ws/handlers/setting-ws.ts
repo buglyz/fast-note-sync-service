@@ -1,5 +1,6 @@
-import { Codes, isAppCode } from "../../lib/code";
+import { Codes } from "../../lib/code";
 import { verifyPermissions } from "../../lib/permission";
+import { toSafeAppCode } from "../../lib/security";
 import { nowMilli } from "../../lib/time";
 import { clampPipelineWindow } from "../../types/env";
 import { WSSendAction } from "../../lib/ws-actions";
@@ -108,7 +109,7 @@ export async function handleSettingModify(
       WSSendAction.SettingModifyAck
     );
   } catch (e) {
-    ctx.toResponse(isAppCode(e) ? e : Codes.ErrorSettingModifyOrCreateFailed.withDetails(String(e)));
+    ctx.toResponse(toSafeAppCode(ctx.config, Codes.ErrorSettingModifyOrCreateFailed, e));
   }
 }
 
@@ -129,7 +130,14 @@ export async function handleSettingCheck(
 
   try {
     const uid = ctx.meta.uid;
-    await new VaultService(ctx.env).getOrCreate(uid, vault);
+    const vaultRow = await new VaultService(ctx.env).getByName(uid, vault);
+    if (!vaultRow) {
+      ctx.toResponse(
+        Codes.Success.withData({ path }).withVault(vault),
+        WSSendAction.SettingSyncNeedUpload
+      );
+      return;
+    }
     const svc = new SettingService(ctx.env, ctx.config, ctx.clientMeta());
     const { mode, setting } = await svc.updateCheck(uid, {
       vault,
@@ -142,7 +150,7 @@ export async function handleSettingCheck(
 
     if (mode === "Create" || mode === "UpdateContent") {
       ctx.toResponse(
-        Codes.Success.withData({ path: setting?.path ?? path }),
+        Codes.Success.withData({ path: setting?.path ?? path }).withVault(vault),
         WSSendAction.SettingSyncNeedUpload
       );
       return;
@@ -154,14 +162,14 @@ export async function handleSettingCheck(
           ctime: setting.ctime,
           mtime: setting.mtime,
           lastTime: setting.lastTime,
-        }),
+        }).withVault(vault),
         WSSendAction.SettingSyncMtime
       );
       return;
     }
     ctx.toResponse(Codes.SuccessNoUpdate.withVault(vault));
   } catch (e) {
-    ctx.toResponse(isAppCode(e) ? e : Codes.ErrorSettingUpdateCheckFailed.withDetails(String(e)));
+    ctx.toResponse(toSafeAppCode(ctx.config, Codes.ErrorSettingUpdateCheckFailed, e));
   }
 }
 
@@ -206,7 +214,7 @@ export async function handleSettingDelete(
       WSSendAction.SettingSyncDelete
     );
   } catch (e) {
-    ctx.toResponse(isAppCode(e) ? e : Codes.ErrorSettingDeleteFailed.withDetails(String(e)));
+    ctx.toResponse(toSafeAppCode(ctx.config, Codes.ErrorSettingDeleteFailed, e));
   }
 }
 
@@ -228,7 +236,7 @@ export async function handleSettingClear(
       WSSendAction.SettingSyncClear
     );
   } catch (e) {
-    ctx.toResponse(isAppCode(e) ? e : Codes.ErrorSettingDeleteFailed.withDetails(String(e)));
+    ctx.toResponse(toSafeAppCode(ctx.config, Codes.ErrorSettingDeleteFailed, e));
   }
 }
 
@@ -242,7 +250,14 @@ export async function handleSettingRePush(
   if (!vault) return;
 
   const uid = ctx.meta.uid;
-  await new VaultService(ctx.env).getOrCreate(uid, vault);
+  const vaultRow = await new VaultService(ctx.env).getByName(uid, vault);
+  if (!vaultRow) {
+    ctx.toResponse(
+      Codes.Success.withData({ path, pathHash, ctime: 0, mtime: 0, lastTime: 0 }).withVault(vault),
+      WSSendAction.SettingSyncDelete
+    );
+    return;
+  }
   const svc = new SettingService(ctx.env, ctx.config, ctx.clientMeta());
 
   try {
@@ -299,10 +314,31 @@ export async function handleSettingSync(
   if (!collected) return;
 
   const uid = ctx.meta.uid;
-  await new VaultService(ctx.env).getOrCreate(uid, vault);
+  const hasWrite = verifyPermissions(ctx.meta.scope, "ws", ctx.meta.clientType, "config_w");
+  const vaultSvc = new VaultService(ctx.env);
+  const syncStartTime = nowMilli();
+  if (hasWrite) {
+    await vaultSvc.getOrCreate(uid, vault);
+  } else {
+    const existingVault = await vaultSvc.getByName(uid, vault);
+    if (!existingVault) {
+      ctx.toResponse(
+        Codes.Success.withData({
+          lastTime: syncStartTime,
+          needUploadCount: 0,
+          needModifyCount: 0,
+          needSyncMtimeCount: 0,
+          needDeleteCount: 0,
+        })
+          .withVault(vault)
+          .withContext(context),
+        WSSendAction.SettingSyncEnd
+      );
+      return;
+    }
+  }
   const svc = new SettingService(ctx.env, ctx.config, ctx.clientMeta());
 
-  const syncStartTime = nowMilli();
   const list = await svc.sync(uid, vault, lastTime);
 
   const cMap = new Map<string, SettingCheckItem>();
@@ -318,26 +354,37 @@ export async function handleSettingSync(
   let needSyncMtimeCount = 0;
   let needDeleteCount = 0;
   const cDelKeys = new Set<string>();
-  const hasWrite = verifyPermissions(ctx.meta.scope, "ws", ctx.meta.clientType, "config_w");
 
-  for (const del of collected.delItems) {
-    cDelKeys.add(del.pathHash);
-    try {
-      await svc.get(uid, { vault, pathHash: del.pathHash });
-      if (hasWrite) {
+  if (hasWrite) {
+    for (const del of collected.delItems) {
+      cDelKeys.add(del.pathHash);
+      try {
+        await svc.get(uid, { vault, pathHash: del.pathHash });
         const deleted = await svc.delete(uid, { vault, path: del.path, pathHash: del.pathHash });
         ctx.broadcastResponse(
-          Codes.Success.withData({ path: deleted.path }).withVault(vault),
+          Codes.Success.withData({
+            path: deleted.path,
+            pathHash: deleted.pathHash,
+            ctime: deleted.ctime,
+            mtime: deleted.mtime,
+            lastTime: deleted.lastTime,
+          }).withVault(vault),
+          true,
+          WSSendAction.SettingSyncDelete
+        );
+      } catch {
+        ctx.broadcastResponse(
+          Codes.Success.withData({
+            path: del.path,
+            pathHash: del.pathHash,
+            ctime: 0,
+            mtime: 0,
+            lastTime: 0,
+          }).withVault(vault),
           true,
           WSSendAction.SettingSyncDelete
         );
       }
-    } catch {
-      ctx.broadcastResponse(
-        Codes.Success.withData({ path: del.path }).withVault(vault),
-        true,
-        WSSendAction.SettingSyncDelete
-      );
     }
   }
 

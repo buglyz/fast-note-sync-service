@@ -1,7 +1,8 @@
 import { Hono } from "hono";
 import { SERVER_VERSION, type Env } from "../../types/env";
 import { Codes } from "../../lib/code";
-import { verifyVaultAccess } from "../../lib/permission";
+import { base64ToBytes, bytesToBase64 } from "../../lib/encoding";
+import { verifyPermissions, verifyVaultAccess } from "../../lib/permission";
 import { WSSendAction } from "../../lib/ws-actions";
 import { VaultService } from "../../services/vault-service";
 import { FolderService } from "../../services/folder-service";
@@ -10,8 +11,13 @@ import { NoteEditService } from "../../services/note-edit-service";
 import { FileService } from "../../services/file-service";
 import { serializeFileDTO, serializeNoteDTO } from "../../services/types";
 import { broadcastToUserViaDO } from "../../ws/sync-hub-do";
-import { getClientMeta, toBool, toNum, type AppContext, type AppVariables } from "../context";
+import { getClientMeta, getClientType, toBool, toNum, type AppContext, type AppVariables } from "../context";
 import { userAuthMiddleware } from "../middleware";
+
+const MAX_MCP_BATCH_SIZE = 20;
+const MAX_MCP_FILE_BYTES = 10 * 1024 * 1024; // 10MB MCP Base64 附件读写上限
+const MAX_MCP_BASE64_CHARS = Math.ceil((MAX_MCP_FILE_BYTES * 4) / 3) + 16;
+const sseEncoder = new TextEncoder();
 
 interface JsonRpcRequest {
   jsonrpc?: string;
@@ -55,6 +61,45 @@ const MCP_TOOLS: McpToolDef[] = [
   { name: "file_recycle_clear", description: "Clear attachment recycle bin", inputSchema: { type: "object", properties: { vault: { type: "string" }, path: { type: "string" } } } },
 ];
 
+const MCP_TOOL_RBAC: Record<string, string> = {
+  vault_list: "note_r",
+  vault_get: "note_r",
+  vault_create_or_update: "note_w",
+  vault_delete: "note_w",
+  folder_delete: "note_w",
+  note_list: "note_r",
+  note_get: "note_r",
+  note_create_or_update: "note_w",
+  note_delete: "note_w",
+  note_rename: "note_w",
+  note_restore: "note_w",
+  note_recycle_clear: "note_w",
+  note_patch_frontmatter: "note_w",
+  note_append: "note_w",
+  note_prepend: "note_w",
+  note_replace: "note_w",
+  note_get_backlinks: "note_r",
+  note_get_outlinks: "note_r",
+  file_list: "file_r",
+  file_get_info: "file_r",
+  file_read: "file_r",
+  file_write: "file_w",
+  file_delete: "file_w",
+  file_rename: "file_w",
+  file_restore: "file_w",
+  file_recycle_clear: "file_w",
+};
+
+function assertMcpToolPermission(c: AppContext, toolName: string): void {
+  const requiredFn = MCP_TOOL_RBAC[toolName];
+  if (!requiredFn) return;
+  const scope = c.get("scope") || "";
+  const clientType = getClientType(c);
+  if (!verifyPermissions(scope, "mcp", clientType, requiredFn)) {
+    throw new Error(`Permission denied: ${requiredFn}`);
+  }
+}
+
 function resolveVault(c: AppContext, args: Record<string, unknown>): string {
   const argVault = typeof args.vault === "string" ? args.vault.trim() : "";
   const headerVault = (c.req.header("X-Default-Vault-Name") || "").trim();
@@ -67,27 +112,17 @@ function resolveVault(c: AppContext, args: Record<string, unknown>): string {
   return v;
 }
 
-function bytesToBase64(bytes: Uint8Array): string {
-  let bin = "";
-  for (let i = 0; i < bytes.byteLength; i++) bin += String.fromCharCode(bytes[i]);
-  return btoa(bin);
-}
-
-function base64ToBytes(b64: string): Uint8Array {
-  const bin = atob(b64);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
-}
-
 async function executeMcpTool(
   c: AppContext,
   name: string,
   args: Record<string, unknown>
 ): Promise<unknown> {
+  assertMcpToolPermission(c, name);
+
   const uid = c.get("user")!.uid;
   const config = c.get("config");
   const client = getClientMeta(c);
+  const allowedVaults = c.get("vaults") || "";
   const vaultSvc = new VaultService(c.env);
   const noteSvc = new NoteService(c.env, config, client);
   const noteEditSvc = new NoteEditService(c.env, config, client);
@@ -95,17 +130,39 @@ async function executeMcpTool(
 
   switch (name) {
     case "vault_list":
-      return { vaults: await vaultSvc.list(uid, c.get("vaults") || "") };
-    case "vault_get":
-      return await vaultSvc.getById(uid, toNum(args.id, 0));
-    case "vault_create_or_update":
-      return await vaultSvc.createOrUpdate(uid, {
-        id: toNum(args.id, 0),
-        vault: String(args.vault ?? ""),
-      });
-    case "vault_delete":
-      await vaultSvc.delete(uid, toNum(args.id, 0));
+      return { vaults: await vaultSvc.list(uid, allowedVaults) };
+    case "vault_get": {
+      const v = await vaultSvc.getById(uid, toNum(args.id, 0));
+      if (v && allowedVaults && !verifyVaultAccess(allowedVaults, v.vault)) {
+        throw new Error(`vault access restricted: ${v.vault}`);
+      }
+      return v;
+    }
+    case "vault_create_or_update": {
+      const vaultName = String(args.vault ?? "");
+      const id = toNum(args.id, 0);
+      if (allowedVaults && !verifyVaultAccess(allowedVaults, vaultName)) {
+        throw new Error(`vault access restricted: ${vaultName}`);
+      }
+      if (id > 0 && allowedVaults) {
+        const existing = await vaultSvc.getById(uid, id);
+        if (existing && !verifyVaultAccess(allowedVaults, existing.vault)) {
+          throw new Error(`vault access restricted: ${existing.vault}`);
+        }
+      }
+      return await vaultSvc.createOrUpdate(uid, { id, vault: vaultName });
+    }
+    case "vault_delete": {
+      const id = toNum(args.id, 0);
+      if (allowedVaults) {
+        const existing = await vaultSvc.getById(uid, id);
+        if (existing && !verifyVaultAccess(allowedVaults, existing.vault)) {
+          throw new Error(`vault access restricted: ${existing.vault}`);
+        }
+      }
+      await vaultSvc.delete(uid, id);
       return { deleted: true };
+    }
 
     case "folder_delete": {
       const vault = resolveVault(c, args);
@@ -121,6 +178,8 @@ async function executeMcpTool(
 
     case "note_list": {
       const vault = resolveVault(c, args);
+      const page = Math.max(1, Math.trunc(toNum(args.page, 1)));
+      const pageSize = Math.min(config.app.maxPageSize, Math.max(1, Math.trunc(toNum(args.pageSize, 20))));
       return await noteSvc.list(
         uid,
         {
@@ -130,8 +189,8 @@ async function executeMcpTool(
           searchContent: toBool(args.searchContent),
           isRecycle: toBool(args.isRecycle),
         },
-        toNum(args.page, 1),
-        toNum(args.pageSize, 20)
+        page,
+        pageSize
       );
     }
     case "note_get": {
@@ -277,7 +336,14 @@ async function executeMcpTool(
 
     case "file_list": {
       const vault = resolveVault(c, args);
-      const res = await fileSvc.list(uid, { vault, keyword: String(args.keyword ?? ""), isRecycle: toBool(args.isRecycle) }, toNum(args.page, 1), toNum(args.pageSize, 20));
+      const page = Math.max(1, Math.trunc(toNum(args.page, 1)));
+      const pageSize = Math.min(config.app.maxPageSize, Math.max(1, Math.trunc(toNum(args.pageSize, 20))));
+      const res = await fileSvc.list(
+        uid,
+        { vault, keyword: String(args.keyword ?? ""), isRecycle: toBool(args.isRecycle) },
+        page,
+        pageSize
+      );
       return { list: res.list.map(serializeFileDTO), pager: res.pager };
     }
     case "file_get_info":
@@ -285,14 +351,27 @@ async function executeMcpTool(
     case "file_read": {
       const vault = resolveVault(c, args);
       const info = await fileSvc.getContentInfo(uid, { vault, path: String(args.path ?? "") });
+      if (info.size > MAX_MCP_FILE_BYTES) {
+        throw new Error(`Attachment exceeds ${Math.floor(MAX_MCP_FILE_BYTES / (1024 * 1024))}MB MCP read limit`);
+      }
       const obj = await c.env.BUCKET.get(info.r2Key);
       if (!obj) throw new Error("Attachment object not found");
       const bytes = new Uint8Array(await obj.arrayBuffer());
+      if (bytes.byteLength > MAX_MCP_FILE_BYTES) {
+        throw new Error(`Attachment exceeds ${Math.floor(MAX_MCP_FILE_BYTES / (1024 * 1024))}MB MCP read limit`);
+      }
       return { path: String(args.path ?? ""), contentType: info.contentType, size: bytes.byteLength, content: bytesToBase64(bytes) };
     }
     case "file_write": {
       const vault = resolveVault(c, args);
-      const bytes = base64ToBytes(String(args.content ?? ""));
+      const b64 = String(args.content ?? "");
+      if (b64.length > MAX_MCP_BASE64_CHARS) {
+        throw new Error(`Attachment exceeds ${Math.floor(MAX_MCP_FILE_BYTES / (1024 * 1024))}MB MCP write limit`);
+      }
+      const bytes = base64ToBytes(b64);
+      if (bytes.byteLength > MAX_MCP_FILE_BYTES) {
+        throw new Error(`Attachment exceeds ${Math.floor(MAX_MCP_FILE_BYTES / (1024 * 1024))}MB MCP write limit`);
+      }
       const file = await fileSvc.directUpload(uid, { vault, path: String(args.path ?? ""), bytes });
       await broadcastToUserViaDO(
         c.env,
@@ -327,6 +406,20 @@ async function executeMcpTool(
     case "file_restore": {
       const vault = resolveVault(c, args);
       const file = await fileSvc.restore(uid, { vault, path: String(args.path ?? "") });
+      await broadcastToUserViaDO(
+        c.env,
+        uid,
+        Codes.Success.withData({
+          path: file.path,
+          pathHash: file.pathHash,
+          contentHash: file.contentHash,
+          size: file.size,
+          ctime: file.ctime,
+          mtime: file.mtime,
+          lastTime: file.lastTime,
+        }).withVault(vault),
+        WSSendAction.FileSyncUpdate
+      );
       return serializeFileDTO(file);
     }
     case "file_recycle_clear": {
@@ -406,16 +499,52 @@ export function createMcpRoutes(): Hono<{ Bindings: Env; Variables: AppVariables
   // StreamableHTTP 传输（POST /api/mcp, GET /api/mcp, DELETE /api/mcp）
   router.post("/mcp", async (c) => {
     const sessionId = c.req.header("Mcp-Session-Id") || crypto.randomUUID();
-    const body = (await c.req.json()) as JsonRpcRequest | JsonRpcRequest[];
+    let body: JsonRpcRequest | JsonRpcRequest[];
+    try {
+      body = (await c.req.json()) as JsonRpcRequest | JsonRpcRequest[];
+    } catch {
+      return c.json(
+        { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error: invalid JSON" } },
+        400
+      );
+    }
 
     if (Array.isArray(body)) {
+      if (body.length === 0 || body.length > MAX_MCP_BATCH_SIZE) {
+        return c.json(
+          {
+            jsonrpc: "2.0",
+            id: null,
+            error: {
+              code: -32600,
+              message: `Invalid Request: batch size must be between 1 and ${MAX_MCP_BATCH_SIZE}`,
+            },
+          },
+          400
+        );
+      }
       const replies = [];
       for (const item of body) {
+        if (!item || typeof item !== "object" || typeof item.method !== "string") {
+          replies.push({
+            jsonrpc: "2.0",
+            id: null,
+            error: { code: -32600, message: "Invalid Request" },
+          });
+          continue;
+        }
         const res = await handleJsonRpc(c, item);
         if (res) replies.push(res);
       }
       c.header("Mcp-Session-Id", sessionId);
       return c.json(replies, 200);
+    }
+
+    if (!body || typeof body !== "object" || typeof body.method !== "string") {
+      return c.json(
+        { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } },
+        400
+      );
     }
 
     const res = await handleJsonRpc(c, body);
@@ -424,10 +553,35 @@ export function createMcpRoutes(): Hono<{ Bindings: Env; Variables: AppVariables
     return c.json(res, 200);
   });
 
-  router.get("/mcp", () => {
+  const createAbortableSseResponse = (c: AppContext, initialEvent: string): Response => {
+    const signal = c.req.raw.signal;
+    let onAbort: (() => void) | undefined;
     const stream = new ReadableStream({
       start(controller) {
-        controller.enqueue(new TextEncoder().encode(": connected\n\n"));
+        controller.enqueue(sseEncoder.encode(initialEvent));
+        if (signal) {
+          if (signal.aborted) {
+            try {
+              controller.close();
+            } catch {
+              // ignore already closed
+            }
+            return;
+          }
+          onAbort = () => {
+            try {
+              controller.close();
+            } catch {
+              // ignore already closed
+            }
+          };
+          signal.addEventListener("abort", onAbort, { once: true });
+        }
+      },
+      cancel() {
+        if (signal && onAbort) {
+          signal.removeEventListener("abort", onAbort);
+        }
       },
     });
     return new Response(stream, {
@@ -438,31 +592,35 @@ export function createMcpRoutes(): Hono<{ Bindings: Env; Variables: AppVariables
         Connection: "keep-alive",
       },
     });
-  });
+  };
+
+  router.get("/mcp", (c) => createAbortableSseResponse(c, ": connected\n\n"));
 
   router.delete("/mcp", (c) => c.body(null, 200));
 
   // Legacy SSE 兼容端点（GET /api/mcp/sse & POST /api/mcp/message）
-  router.get("/mcp/sse", () => {
+  router.get("/mcp/sse", (c) => {
     const sessionId = crypto.randomUUID();
     const endpoint = `/api/mcp/message?sessionId=${sessionId}`;
-    const stream = new ReadableStream({
-      start(controller) {
-        controller.enqueue(new TextEncoder().encode(`event: endpoint\ndata: ${endpoint}\n\n`));
-      },
-    });
-    return new Response(stream, {
-      status: 200,
-      headers: {
-        "Content-Type": "text/event-stream",
-        "Cache-Control": "no-cache",
-        Connection: "keep-alive",
-      },
-    });
+    return createAbortableSseResponse(c, `event: endpoint\ndata: ${endpoint}\n\n`);
   });
 
   router.post("/mcp/message", async (c) => {
-    const body = (await c.req.json()) as JsonRpcRequest;
+    let body: JsonRpcRequest;
+    try {
+      body = (await c.req.json()) as JsonRpcRequest;
+    } catch {
+      return c.json(
+        { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error: invalid JSON" } },
+        400
+      );
+    }
+    if (!body || typeof body !== "object" || typeof body.method !== "string") {
+      return c.json(
+        { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } },
+        400
+      );
+    }
     const res = await handleJsonRpc(c, body);
     if (!res) return c.body(null, 202);
     return c.json(res, 200);

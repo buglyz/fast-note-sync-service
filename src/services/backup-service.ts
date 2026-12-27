@@ -1,13 +1,22 @@
-import { zipSync } from "fflate";
+import { zipSync, type Zippable } from "fflate";
 import type { AppConfig, Env } from "../types/env";
 import { Codes } from "../lib/code";
 import { uploadToRemoteStorage } from "../lib/cloud-storage";
 import { calcNextBackupRunTimex } from "../lib/cron";
-import { guessContentType } from "../lib/path";
-import { formatTimex, nowTimex } from "../lib/time";
+import { getFileExt, guessContentType } from "../lib/path";
+import { formatTimex, nowTimex, parseUtcTimeMs } from "../lib/time";
 import { StorageService } from "./storage-service";
 import { VaultService } from "./vault-service";
 import { normalizePager, type ListResult } from "./types";
+
+const MAX_BACKUP_ARCHIVE_BYTES = 40 * 1024 * 1024; // Workers 128MB 内存安全阈值
+const BACKUP_LOCK_STALE_MS = 15 * 60 * 1000;
+const PRECOMPRESSED_EXTS = new Set([
+  ".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif", ".ico",
+  ".mp4", ".webm", ".mov", ".mp3", ".m4a", ".ogg", ".flac",
+  ".zip", ".gz", ".7z", ".rar", ".pdf", ".woff2", ".woff",
+]);
+const backupTextEncoder = new TextEncoder();
 
 interface BackupConfigRow {
   id: number;
@@ -104,19 +113,11 @@ export class BackupService {
     this.storageSvc = new StorageService(env, config);
   }
 
-  async getConfigs(uid: number): Promise<BackupConfigDTO[]> {
-    const rows = await this.env.DB.prepare(
-      "SELECT * FROM backup_config WHERE uid = ? ORDER BY id DESC"
-    )
-      .bind(uid)
-      .all<BackupConfigRow>();
-    const vaults = await this.vaultSvc.list(uid);
-    const vMap = new Map(vaults.map((v) => [v.id, v.vault]));
-
-    return (rows.results ?? []).map((r) => ({
+  private rowToConfigDTO(r: BackupConfigRow, vaultName: string): BackupConfigDTO {
+    return {
       id: r.id,
       uid: r.uid,
-      vault: vMap.get(r.vault_id) ?? "",
+      vault: vaultName,
       type: r.type,
       storageIds: r.storage_ids,
       isEnabled: r.is_enabled === 1,
@@ -132,7 +133,19 @@ export class BackupService {
       lastMessage: r.last_message,
       createdAt: formatTimex(r.created_at),
       updatedAt: formatTimex(r.updated_at),
-    }));
+    };
+  }
+
+  async getConfigs(uid: number): Promise<BackupConfigDTO[]> {
+    const rows = await this.env.DB.prepare(
+      "SELECT * FROM backup_config WHERE uid = ? ORDER BY id DESC"
+    )
+      .bind(uid)
+      .all<BackupConfigRow>();
+    const vaults = await this.vaultSvc.list(uid);
+    const vMap = new Map(vaults.map((v) => [v.id, v.vault]));
+
+    return (rows.results ?? []).map((r) => this.rowToConfigDTO(r, vMap.get(r.vault_id) ?? ""));
   }
 
   async updateConfig(
@@ -152,6 +165,11 @@ export class BackupService {
     }
   ): Promise<BackupConfigDTO> {
     if (!params.vault) throw Codes.ErrorBackupVaultRequired;
+    if ((params.passwordMode ?? 0) > 0) {
+      throw Codes.ErrorInvalidParams.withDetails(
+        "Encrypted ZIP backup is not supported on Cloudflare Workers; please set passwordMode to 0"
+      );
+    }
     const vaultId = await this.vaultSvc.mustGetId(uid, params.vault);
     const nowMs = Date.now();
     const now = formatTimex(nowMs)!;
@@ -191,8 +209,12 @@ export class BackupService {
         )
         .run();
 
-      const list = await this.getConfigs(uid);
-      return list.find((c) => c.id === params.id)!;
+      const updatedRow = (await this.env.DB.prepare(
+        "SELECT * FROM backup_config WHERE id = ? AND uid = ?"
+      )
+        .bind(params.id, uid)
+        .first<BackupConfigRow>())!;
+      return this.rowToConfigDTO(updatedRow, params.vault);
     }
 
     const res = await this.env.DB.prepare(
@@ -220,8 +242,12 @@ export class BackupService {
       .run();
 
     const newId = Number(res.meta?.last_row_id ?? 0);
-    const list = await this.getConfigs(uid);
-    return list.find((c) => c.id === newId)!;
+    const createdRow = (await this.env.DB.prepare(
+      "SELECT * FROM backup_config WHERE id = ? AND uid = ?"
+    )
+      .bind(newId, uid)
+      .first<BackupConfigRow>())!;
+    return this.rowToConfigDTO(createdRow, params.vault);
   }
 
   async deleteConfig(uid: number, id: number): Promise<void> {
@@ -297,6 +323,13 @@ export class BackupService {
       .first<BackupConfigRow>();
     if (!cfg) throw Codes.ErrorBackupConfigNotFound;
 
+    // 显式拦截未实现的加密归档模式，杜绝静默上传明文压缩包
+    if (cfg.password_mode > 0) {
+      throw Codes.ErrorBackupTaskFailed.withDetails(
+        "Encrypted ZIP backup is not supported on Cloudflare Workers; please disable backup password"
+      );
+    }
+
     const vault = await this.vaultSvc.getById(uid, cfg.vault_id);
     if (!vault) throw Codes.ErrorVaultNotFound;
 
@@ -312,92 +345,210 @@ export class BackupService {
     }
     if (storageIds.length === 0) throw Codes.ErrorBackupStorageIDInvalid;
 
-    const startTime = nowTimex();
-    await this.env.DB.prepare(
-      "UPDATE backup_config SET last_status = 1, last_run_time = ?, updated_at = ? WHERE id = ?"
+    // 预先解析可用存储目标，全部被禁用或删除时立即失败，不误报 success
+    const enabledStorages: { id: number; remoteCfg: Parameters<typeof uploadToRemoteStorage>[0] }[] = [];
+    for (const sid of storageIds) {
+      const st = await this.storageSvc.getById(uid, sid);
+      if (!st || st.is_enabled !== 1) continue;
+      enabledStorages.push({
+        id: sid,
+        remoteCfg: {
+          type: st.type,
+          endpoint: st.endpoint,
+          region: st.region,
+          accountId: st.account_id,
+          bucketName: st.bucket_name,
+          accessKeyId: st.access_key_id,
+          accessKeySecret: st.access_key_secret,
+          customPath: st.custom_path,
+          user: st.user,
+          password: st.password,
+        },
+      });
+    }
+    if (enabledStorages.length === 0) {
+      throw Codes.ErrorBackupStorageIDInvalid.withDetails("No enabled storage available for backup");
+    }
+
+    // 并发防重入锁（条件 UPDATE，避免手动触发与定时 alarm 并发叠跑；15 分钟超时自愈防死锁）
+    const startTime = formatTimex(nowMs)!;
+    const staleBefore = formatTimex(nowMs - BACKUP_LOCK_STALE_MS)!;
+    const prevLastRunMs =
+      cfg.type === "incremental" ? parseUtcTimeMs(cfg.last_run_time) : null;
+
+    const lockRes = await this.env.DB.prepare(
+      `UPDATE backup_config
+       SET last_status = 1, last_run_time = ?, updated_at = ?
+       WHERE id = ? AND uid = ? AND (last_status != 1 OR updated_at IS NULL OR updated_at < ?)`
     )
-      .bind(startTime, startTime, cfg.id)
+      .bind(startTime, startTime, cfg.id, uid, staleBefore)
       .run();
+    if ((lockRes.meta?.changes ?? 0) === 0) {
+      throw Codes.ErrorBackupTaskFailed.withDetails("Backup task is already running");
+    }
 
-    const notes = await this.env.DB.prepare(
-      "SELECT path, content FROM note WHERE uid = ? AND vault_id = ? AND action != 'delete'"
-    )
-      .bind(uid, cfg.vault_id)
-      .all<{ path: string; content: string }>();
+    const notes =
+      prevLastRunMs !== null
+        ? await this.env.DB.prepare(
+            "SELECT path, content FROM note WHERE uid = ? AND vault_id = ? AND action != 'delete' AND updated_timestamp > ?"
+          )
+            .bind(uid, cfg.vault_id, prevLastRunMs)
+            .all<{ path: string; content: string }>()
+        : await this.env.DB.prepare(
+            "SELECT path, content FROM note WHERE uid = ? AND vault_id = ? AND action != 'delete'"
+          )
+            .bind(uid, cfg.vault_id)
+            .all<{ path: string; content: string }>();
 
-    const files = await this.env.DB.prepare(
-      "SELECT path, save_path FROM file WHERE uid = ? AND vault_id = ? AND action != 'delete'"
-    )
-      .bind(uid, cfg.vault_id)
-      .all<{ path: string; save_path: string }>();
+    const files =
+      prevLastRunMs !== null
+        ? await this.env.DB.prepare(
+            "SELECT path, save_path, size FROM file WHERE uid = ? AND vault_id = ? AND action != 'delete' AND updated_timestamp > ?"
+          )
+            .bind(uid, cfg.vault_id, prevLastRunMs)
+            .all<{ path: string; save_path: string; size: number }>()
+        : await this.env.DB.prepare(
+            "SELECT path, save_path, size FROM file WHERE uid = ? AND vault_id = ? AND action != 'delete'"
+          )
+            .bind(uid, cfg.vault_id)
+            .all<{ path: string; save_path: string; size: number }>();
 
-    const encoder = new TextEncoder();
     const vaultPrefix = cfg.include_vault_name === 1 ? `${vault.vault}/` : "";
     let overallOk = true;
     let lastMsg = "success";
 
-    for (const sid of storageIds) {
-      const st = await this.storageSvc.getById(uid, sid);
-      if (!st || st.is_enabled !== 1) continue;
-
-      const remoteCfg = {
-        type: st.type,
-        endpoint: st.endpoint,
-        region: st.region,
-        accountId: st.account_id,
-        bucketName: st.bucket_name,
-        accessKeyId: st.access_key_id,
-        accessKeySecret: st.access_key_secret,
-        customPath: st.custom_path,
-        user: st.user,
-        password: st.password,
-      };
-
-      try {
-        if (cfg.type === "sync") {
-          let totalBytes = 0;
-          let count = 0;
-          for (const n of notes.results ?? []) {
-            const bytes = encoder.encode(n.content);
-            await uploadToRemoteStorage(remoteCfg, `${vaultPrefix}${n.path}`, bytes, "text/markdown; charset=utf-8");
-            totalBytes += bytes.byteLength;
-            count++;
+    try {
+      if (cfg.type === "sync") {
+        for (const target of enabledStorages) {
+          try {
+            let totalBytes = 0;
+            let count = 0;
+            for (const n of notes.results ?? []) {
+              const bytes = backupTextEncoder.encode(n.content);
+              await uploadToRemoteStorage(
+                target.remoteCfg,
+                `${vaultPrefix}${n.path}`,
+                bytes,
+                "text/markdown; charset=utf-8"
+              );
+              totalBytes += bytes.byteLength;
+              count++;
+            }
+            for (const f of files.results ?? []) {
+              const obj = await this.env.BUCKET.get(f.save_path);
+              if (!obj) continue;
+              const bytes = new Uint8Array(await obj.arrayBuffer());
+              await uploadToRemoteStorage(
+                target.remoteCfg,
+                `${vaultPrefix}${f.path}`,
+                bytes,
+                guessContentType(f.path)
+              );
+              totalBytes += bytes.byteLength;
+              count++;
+            }
+            const endTime = nowTimex();
+            await this.recordHistory(
+              uid,
+              cfg.id,
+              target.id,
+              cfg.type,
+              startTime,
+              endTime,
+              2,
+              totalBytes,
+              count,
+              "sync completed",
+              vaultPrefix
+            );
+          } catch (e) {
+            overallOk = false;
+            lastMsg = e instanceof Error ? e.message : String(e);
+            await this.recordHistory(uid, cfg.id, target.id, cfg.type, startTime, nowTimex(), 3, 0, 0, lastMsg, "");
           }
-          for (const f of files.results ?? []) {
-            const obj = await this.env.BUCKET.get(f.save_path);
-            if (!obj) continue;
-            const bytes = new Uint8Array(await obj.arrayBuffer());
-            await uploadToRemoteStorage(remoteCfg, `${vaultPrefix}${f.path}`, bytes, guessContentType(f.path));
-            totalBytes += bytes.byteLength;
-            count++;
-          }
-          const endTime = nowTimex();
-          await this.recordHistory(uid, cfg.id, sid, cfg.type, startTime, endTime, 2, totalBytes, count, "sync completed", `${vaultPrefix}`);
-        } else {
-          const zipEntries: Record<string, Uint8Array> = {};
-          let count = 0;
-          for (const n of notes.results ?? []) {
-            zipEntries[`${vaultPrefix}${n.path}`] = encoder.encode(n.content);
-            count++;
-          }
-          for (const f of files.results ?? []) {
-            const obj = await this.env.BUCKET.get(f.save_path);
-            if (!obj) continue;
-            zipEntries[`${vaultPrefix}${f.path}`] = new Uint8Array(await obj.arrayBuffer());
-            count++;
-          }
-          const zipped = zipSync(zipEntries, { level: 6 });
-          const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-          const archiveName = `backup_${vault.vault}_${cfg.type}_${stamp}.zip`;
-          await uploadToRemoteStorage(remoteCfg, archiveName, zipped, "application/zip");
-          const endTime = nowTimex();
-          await this.recordHistory(uid, cfg.id, sid, cfg.type, startTime, endTime, 2, zipped.byteLength, count, "backup archive uploaded", archiveName);
         }
-      } catch (e) {
-        overallOk = false;
-        lastMsg = e instanceof Error ? e.message : String(e);
-        await this.recordHistory(uid, cfg.id, sid, cfg.type, startTime, nowTimex(), 3, 0, 0, lastMsg, "");
+      } else {
+        // ZIP 归档仅打包一次并在所有目标存储间复用；媒体类采用 level:0、文本类采用 level:1，并设置体积上限防 OOM
+        const zipEntries: Zippable = {};
+        let totalRawBytes = 0;
+        let count = 0;
+
+        for (const n of notes.results ?? []) {
+          const bytes = backupTextEncoder.encode(n.content);
+          totalRawBytes += bytes.byteLength;
+          if (totalRawBytes > MAX_BACKUP_ARCHIVE_BYTES) {
+            throw new Error(
+              `Backup payload exceeds ${Math.floor(MAX_BACKUP_ARCHIVE_BYTES / (1024 * 1024))}MB archive limit; please use 'sync' mode`
+            );
+          }
+          zipEntries[`${vaultPrefix}${n.path}`] = [bytes, { level: 1 }];
+          count++;
+        }
+
+        for (const f of files.results ?? []) {
+          if (totalRawBytes + Math.max(0, f.size) > MAX_BACKUP_ARCHIVE_BYTES) {
+            throw new Error(
+              `Backup payload exceeds ${Math.floor(MAX_BACKUP_ARCHIVE_BYTES / (1024 * 1024))}MB archive limit; please use 'sync' mode`
+            );
+          }
+          const obj = await this.env.BUCKET.get(f.save_path);
+          if (!obj) continue;
+          const bytes = new Uint8Array(await obj.arrayBuffer());
+          totalRawBytes += bytes.byteLength;
+          if (totalRawBytes > MAX_BACKUP_ARCHIVE_BYTES) {
+            throw new Error(
+              `Backup payload exceeds ${Math.floor(MAX_BACKUP_ARCHIVE_BYTES / (1024 * 1024))}MB archive limit; please use 'sync' mode`
+            );
+          }
+          const level = PRECOMPRESSED_EXTS.has(getFileExt(f.path)) ? 0 : 1;
+          zipEntries[`${vaultPrefix}${f.path}`] = [bytes, { level }];
+          count++;
+        }
+
+        const zipped = zipSync(zipEntries);
+        const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+        const archiveName = `backup_${vault.vault}_${cfg.type}_${stamp}.zip`;
+
+        for (const target of enabledStorages) {
+          try {
+            await uploadToRemoteStorage(target.remoteCfg, archiveName, zipped, "application/zip");
+            const endTime = nowTimex();
+            await this.recordHistory(
+              uid,
+              cfg.id,
+              target.id,
+              cfg.type,
+              startTime,
+              endTime,
+              2,
+              zipped.byteLength,
+              count,
+              "backup archive uploaded",
+              archiveName
+            );
+          } catch (e) {
+            overallOk = false;
+            lastMsg = e instanceof Error ? e.message : String(e);
+            await this.recordHistory(uid, cfg.id, target.id, cfg.type, startTime, nowTimex(), 3, 0, 0, lastMsg, "");
+          }
+        }
       }
+    } catch (e) {
+      overallOk = false;
+      lastMsg = e instanceof Error ? e.message : String(e);
+      await this.recordHistory(
+        uid,
+        cfg.id,
+        enabledStorages[0].id,
+        cfg.type,
+        startTime,
+        nowTimex(),
+        3,
+        0,
+        0,
+        lastMsg,
+        ""
+      );
     }
 
     const finishMs = Math.max(Date.now(), nowMs);
@@ -410,6 +561,17 @@ export class BackupService {
     )
       .bind(overallOk ? 2 : 3, lastMsg, nextRun, formatTimex(finishMs)!, cfg.id)
       .run();
+
+    // 按配置保留天数清理过期备份历史记录
+    if (cfg.retention_days > 0) {
+      const cutoff = formatTimex(finishMs - cfg.retention_days * 86400 * 1000)!;
+      await this.env.DB.prepare(
+        "DELETE FROM backup_history WHERE uid = ? AND config_id = ? AND created_at < ?"
+      )
+        .bind(uid, cfg.id, cutoff)
+        .run()
+        .catch(() => {});
+    }
   }
 
   private async recordHistory(
@@ -464,5 +626,23 @@ export class BackupService {
       executed++;
     }
     return executed;
+  }
+
+  /** 分批清理过期备份历史，防止 backup_history 无限膨胀 */
+  async cleanupExpiredHistory(defaultRetentionDays = 30): Promise<number> {
+    const cutoff = formatTimex(Date.now() - Math.max(1, defaultRetentionDays) * 86400 * 1000)!;
+    let total = 0;
+    for (let round = 0; round < 10; round++) {
+      const res = await this.env.DB.prepare(
+        `DELETE FROM backup_history
+         WHERE id IN (SELECT id FROM backup_history WHERE created_at < ? LIMIT 500)`
+      )
+        .bind(cutoff)
+        .run();
+      const changes = res.meta?.changes ?? 0;
+      total += changes;
+      if (changes < 500) break;
+    }
+    return total;
   }
 }

@@ -2,6 +2,7 @@ import type { Env } from "../types/env";
 import { Codes } from "../lib/code";
 import { encodeHash32 } from "../lib/hash";
 import { getBaseName, getParentDir, trimSlashes, validateSafeRelPath } from "../lib/path";
+import { escapeSqlLike } from "../lib/security";
 import { formatTimex, nowMilli, nowTimex } from "../lib/time";
 import { VaultService } from "./vault-service";
 import { SyncLogService } from "./sync-log-service";
@@ -127,7 +128,7 @@ export class FolderService {
     const cleanPath = trimSlashes(params.path);
     if (!validateSafeRelPath(cleanPath)) throw Codes.ErrorInvalidPath;
     const vault = await this.vaultSvc.getOrCreate(uid, params.vault);
-    const ph = params.pathHash || encodeHash32(cleanPath);
+    const ph = encodeHash32(cleanPath);
     const parentDir = getParentDir(cleanPath);
     const fid = parentDir ? await this.ensurePathFid(uid, vault.id, parentDir) : 0;
     const level = cleanPath.split("/").length;
@@ -244,7 +245,7 @@ export class FolderService {
     }
 
     const vault = await this.vaultSvc.getOrCreate(uid, params.vault);
-    const oldPh = params.oldPathHash || encodeHash32(oldPath);
+    const oldPh = oldPath ? encodeHash32(oldPath) : params.oldPathHash || "";
     const existingOld = await this.env.DB.prepare(
       "SELECT * FROM folder WHERE uid = ? AND vault_id = ? AND path_hash = ? AND action != 'delete' LIMIT 1"
     )
@@ -254,7 +255,7 @@ export class FolderService {
     const newFolder = await this.updateOrCreate(uid, {
       vault: params.vault,
       path: newPath,
-      pathHash: params.pathHash || encodeHash32(newPath),
+      pathHash: encodeHash32(newPath),
     });
 
     if (!existingOld) {
@@ -269,24 +270,28 @@ export class FolderService {
       .bind(nowMs, nowMs, now, existingOld.id)
       .run();
 
-    // 同步迁移所有子目录的 fid 和路径前缀
+    // 转义 LIKE 通配符并严格按 level ASC 顺序迁移子目录，防止误迁含 _/% 的无关目录或重复建行
     const prefix = `${existingOld.path}/`;
     const subFolders = await this.env.DB.prepare(
-      "SELECT * FROM folder WHERE uid = ? AND vault_id = ? AND action != 'delete' AND path LIKE ?"
+      "SELECT * FROM folder WHERE uid = ? AND vault_id = ? AND action != 'delete' AND path LIKE ? ESCAPE '\\' ORDER BY level ASC, path ASC"
     )
-      .bind(uid, vault.id, `${prefix}%`)
+      .bind(uid, vault.id, `${escapeSqlLike(prefix)}%`)
       .all<FolderRow>();
 
+    const migratedIdByPath = new Map<string, number>([[newPath, newFolder.id]]);
     for (const sf of subFolders.results ?? []) {
       const targetSub = `${newPath}/${sf.path.slice(prefix.length)}`;
       const targetSubPh = encodeHash32(targetSub);
       const subParent = getParentDir(targetSub);
-      const subFid = await this.ensurePathFid(uid, vault.id, subParent);
+      const subFid =
+        migratedIdByPath.get(subParent) ??
+        (await this.ensurePathFid(uid, vault.id, subParent));
       await this.env.DB.prepare(
         "UPDATE folder SET path = ?, path_hash = ?, fid = ?, level = ?, updated_timestamp = ?, updated_at = ? WHERE id = ?"
       )
         .bind(targetSub, targetSubPh, subFid, targetSub.split("/").length, nowMs, now, sf.id)
         .run();
+      migratedIdByPath.set(targetSub, sf.id);
     }
 
     const deletedOld = await this.env.DB.prepare("SELECT * FROM folder WHERE id = ?")

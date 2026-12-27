@@ -92,7 +92,13 @@ export class SyncLogService {
     const where: string[] = ["uid = ?"];
     const binds: unknown[] = [uid];
 
-    if (filters.vaultId && filters.vaultId > 0) {
+    if (filters.vaultId !== undefined) {
+      if (filters.vaultId <= 0) {
+        return {
+          list: [],
+          pager: { page: pager.page, pageSize: pager.pageSize, totalRows: 0 },
+        };
+      }
       where.push("vault_id = ?");
       binds.push(filters.vaultId);
     }
@@ -147,9 +153,17 @@ export class SyncLogService {
     const ms = parseDurationMs(retentionStr, 30 * 86400 * 1000);
     if (ms <= 0) return 0;
     const cutoff = new Date(Date.now() - ms).toISOString().replace("T", " ").slice(0, 19);
-    const res = await this.env.DB.prepare("DELETE FROM sync_log WHERE created_at < ?")
-      .bind(cutoff)
-      .run();
-    return res.meta?.changes ?? 0;
+    let total = 0;
+    for (let round = 0; round < 10; round++) {
+      const res = await this.env.DB.prepare(
+        "DELETE FROM sync_log WHERE id IN (SELECT id FROM sync_log WHERE created_at < ? LIMIT 500)"
+      )
+        .bind(cutoff)
+        .run();
+      const changes = res.meta?.changes ?? 0;
+      total += changes;
+      if (changes < 500) break;
+    }
+    return total;
   }
 }

@@ -2,12 +2,13 @@ import { Hono } from "hono";
 import type { Env } from "../../types/env";
 import { encodeHash32 } from "../../lib/hash";
 import { getFileExt } from "../../lib/path";
+import { buildSafeAttachmentHeaders, escapeScriptJson } from "../../lib/security";
 import { FileService } from "../../services/file-service";
 import type { AppVariables } from "../context";
 
 function injectApiUrl(html: string, apiUrl: string): string {
   const script = apiUrl
-    ? `<script>localStorage.setItem('API_URL', ${JSON.stringify(apiUrl)});</script>`
+    ? `<script>localStorage.setItem('API_URL', ${escapeScriptJson(apiUrl)});</script>`
     : "<script>localStorage.removeItem('API_URL');</script>";
   if (html.includes("</body>")) {
     return html.replace("</body>", `${script}</body>`);
@@ -55,10 +56,19 @@ export function createStaticRoutes(): Hono<{ Bindings: Env; Variables: AppVariab
     const uid = Number.parseInt(uidStr, 10);
     if (!Number.isFinite(uid) || uid <= 0) return c.text("Not Found", 404);
 
-    const vault = decodeURIComponent(c.req.param("vault"));
     const urlPath = new URL(c.req.url).pathname;
-    const prefix = `/attachments/${c.req.param("uid")}/${c.req.param("vault")}/`;
-    const filePath = decodeURIComponent(urlPath.slice(prefix.length)).replace(/^\/+/, "");
+    // 基于原始 URL 路径分段切片，避免中文/空格 Vault 名经解码后长度错位
+    const rawParts = urlPath.split("/");
+    // ["", "attachments", rawUid, rawVault, ...rest]
+    if (rawParts.length < 5) return c.text("Not Found", 404);
+    let vault = "";
+    let filePath = "";
+    try {
+      vault = decodeURIComponent(rawParts[3]);
+      filePath = decodeURIComponent(rawParts.slice(4).join("/")).replace(/^\/+/, "");
+    } catch {
+      return c.text("Bad Request", 400);
+    }
     if (!vault || !filePath) return c.text("Not Found", 404);
 
     const allowedVaults = cfg.allowedVaults[uidStr] ?? [];
@@ -78,10 +88,12 @@ export function createStaticRoutes(): Hono<{ Bindings: Env; Variables: AppVariab
       const obj = await c.env.BUCKET.get(info.r2Key);
       if (!obj) return c.text("Not Found", 404);
 
-      const headers = new Headers();
-      headers.set("Content-Type", info.contentType);
-      headers.set("Cache-Control", "public, s-maxage=31536000, max-age=31536000, must-revalidate");
-      headers.set("ETag", info.etag);
+      const headers = buildSafeAttachmentHeaders({
+        contentType: info.contentType,
+        filePath,
+        etag: info.etag,
+        cacheControl: "public, s-maxage=31536000, max-age=31536000, must-revalidate",
+      });
       return new Response(obj.body, { status: 200, headers });
     } catch {
       return c.text("Not Found", 404);

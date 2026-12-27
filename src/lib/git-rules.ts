@@ -34,35 +34,102 @@ export function normalizeSettingGitPath(raw: string): string | null {
   return sanitizeGitRepoPath(withPrefix);
 }
 
-function escapeRegexChar(ch: string): string {
-  return ch.replace(/[.+^${}()|[\]\\]/g, "\\$&");
-}
+const MAX_GLOB_PATTERN_LENGTH = 256;
 
-function globToRegex(pattern: string): RegExp {
-  let out = "^";
+/**
+ * 线性复杂度 / 多项式最坏上界 glob 匹配器（支持 `**`、`*`、`?`），彻底免疫多 `**` 嵌套引发的 ReDoS
+ */
+function matchGlobLinear(targetPath: string, rawPattern: string): boolean {
+  if (rawPattern.length > MAX_GLOB_PATTERN_LENGTH) return false;
+  // 归一化连续 `*` 与重复 `/**/`，防止无意义膨胀
+  const pattern = rawPattern
+    .replace(/\*{3,}/g, "**")
+    .replace(/(?:\/\*\*){2,}/g, "/**");
+
+  // 解析为扁平 token 列表，以保证 DP 状态维度可控
+  type Tok =
+    | { kind: "globstar_dir" } // "**/" 匹配 0 个或多个完整目录前缀
+    | { kind: "globstar" } // "**" 匹配任意字符（含 "/"）
+    | { kind: "star" } // "*" 匹配非 "/" 任意长度
+    | { kind: "qmark" } // "?" 匹配单个非 "/" 字符
+    | { kind: "lit"; ch: string };
+
+  const tokens: Tok[] = [];
   for (let i = 0; i < pattern.length; i++) {
     const ch = pattern[i];
     if (ch === "*") {
       if (pattern[i + 1] === "*") {
-        // "**/" 匹配零层或多层目录；末尾 "**" 匹配任意剩余路径
         if (pattern[i + 2] === "/") {
-          out += "(?:.*/)?";
+          tokens.push({ kind: "globstar_dir" });
           i += 2;
         } else {
-          out += ".*";
+          tokens.push({ kind: "globstar" });
           i += 1;
         }
       } else {
-        out += "[^/]*";
+        tokens.push({ kind: "star" });
       }
     } else if (ch === "?") {
-      out += "[^/]";
+      tokens.push({ kind: "qmark" });
     } else {
-      out += escapeRegexChar(ch);
+      tokens.push({ kind: "lit", ch });
     }
   }
-  out += "$";
-  return new RegExp(out);
+
+  const m = tokens.length;
+  const n = targetPath.length;
+  let prev = new Uint8Array(n + 1);
+  prev[0] = 1;
+
+  for (let ti = 0; ti < m; ti++) {
+    const tok = tokens[ti];
+    const curr = new Uint8Array(n + 1);
+
+    if (tok.kind === "globstar") {
+      let seen = false;
+      for (let j = 0; j <= n; j++) {
+        if (prev[j]) seen = true;
+        if (seen) curr[j] = 1;
+      }
+    } else if (tok.kind === "globstar_dir") {
+      // 匹配空串（0 层目录）或以 "/" 结尾的任意前缀
+      let seen = false;
+      for (let j = 0; j <= n; j++) {
+        if (prev[j]) {
+          curr[j] = 1;
+          seen = true;
+        }
+        if (seen && j > 0 && targetPath[j - 1] === "/") {
+          curr[j] = 1;
+        }
+      }
+    } else if (tok.kind === "star") {
+      let active = false;
+      for (let j = 0; j <= n; j++) {
+        if (j > 0 && targetPath[j - 1] === "/") {
+          active = false;
+        }
+        if (prev[j]) active = true;
+        if (active) curr[j] = 1;
+      }
+    } else if (tok.kind === "qmark") {
+      for (let j = 1; j <= n; j++) {
+        if (prev[j - 1] && targetPath[j - 1] !== "/") {
+          curr[j] = 1;
+        }
+      }
+    } else {
+      for (let j = 1; j <= n; j++) {
+        if (prev[j - 1] && targetPath[j - 1] === tok.ch) {
+          curr[j] = 1;
+        }
+      }
+    }
+
+    prev = curr;
+  }
+
+  return prev[n] === 1;
 }
 
 function matchSinglePattern(targetPath: string, rawPattern: string): boolean {
@@ -82,7 +149,7 @@ function matchSinglePattern(targetPath: string, rawPattern: string): boolean {
   for (const rule of candidates) {
     if (rule.includes("*") || rule.includes("?")) {
       const stripped = rule.endsWith("/") ? `${rule}**` : rule;
-      if (globToRegex(stripped).test(targetPath)) return true;
+      if (matchGlobLinear(targetPath, stripped)) return true;
       continue;
     }
 

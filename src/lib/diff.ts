@@ -30,7 +30,10 @@ function shouldCheckLines(base: string): boolean {
 }
 
 function createDmp(): DiffMatchPatch {
-  return new DiffMatchPatch();
+  const dmp = new DiffMatchPatch();
+  // 控制单次 Diff CPU 时间预算（250ms），避免大文档触发 Workers CPU 超时
+  dmp.Diff_Timeout = 0.25;
+  return dmp;
 }
 
 /** 三方文本合并（100% 复刻原版 pkg/diff/diff.go MergeTexts） */
@@ -178,26 +181,25 @@ function extractLineChangesFromDiffs(
       const startLine = lineNum;
       const isModify = i + 1 < diffs.length && diffs[i + 1][0] === DIFF_INSERT;
       const newContent = isModify ? diffs[i + 1][1] : "";
-      let currentLine = startLine;
+      const changeType: LineChangeType = isModify ? "modified" : "deleted";
 
+      // 按行一次写入变更记录，避免大删除块按字符重复 Map.set
+      let newlineCount = 0;
       for (let j = 0; j < text.length; j++) {
-        changes.set(currentLine, {
-          changeType: isModify ? "modified" : "deleted",
-          newContent,
-          isAtEnd: currentLine >= totalLines - 1,
-        });
-        if (text[j] === "\n") {
-          currentLine++;
-          lineNum++;
-        }
+        if (text[j] === "\n") newlineCount++;
       }
-      if (text.length > 0 && !text.endsWith("\n")) {
-        changes.set(currentLine, {
-          changeType: isModify ? "modified" : "deleted",
+      const lastAffectedLine =
+        text.length > 0 && !text.endsWith("\n")
+          ? startLine + newlineCount
+          : startLine + Math.max(0, newlineCount - 1);
+      for (let ln = startLine; ln <= lastAffectedLine; ln++) {
+        changes.set(ln, {
+          changeType,
           newContent,
-          isAtEnd: currentLine >= totalLines - 1,
+          isAtEnd: ln >= totalLines - 1,
         });
       }
+      lineNum += newlineCount;
     } else if (op === DIFF_INSERT) {
       if (i === 0 || diffs[i - 1][0] !== DIFF_DELETE) {
         changes.set(lineNum, {
@@ -225,7 +227,7 @@ function isOnlyAppendAtEnd(changes: Map<number, LineChange>): boolean {
 /** 计算历史补丁文本（与 Go diffmatchpatch.PatchToText 一致） */
 export function makeDiffPatchText(before: string, after: string): string {
   const dmp = createDmp();
-  const diffs = dmp.diff_main(before, after, false);
+  const diffs = dmp.diff_main(before, after, shouldCheckLines(before));
   const patches = dmp.patch_make(before, diffs);
   return dmp.patch_toText(patches);
 }
@@ -243,6 +245,6 @@ export function applyDiffPatchText(before: string, patchText: string): string {
 export function computeHistoryDiffs(before: string, patchText: string): HistoryDiffItem[] {
   const dmp = createDmp();
   const restored = applyDiffPatchText(before, patchText);
-  const diffs = dmp.diff_main(before, restored, false);
+  const diffs = dmp.diff_main(before, restored, shouldCheckLines(before));
   return diffs.map(([op, text]) => ({ Type: op, Text: text }));
 }

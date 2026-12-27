@@ -3,6 +3,7 @@ import { Codes } from "../lib/code";
 import { encodeHash32, utf8ByteLength } from "../lib/hash";
 import { parseWikiLinks } from "../lib/link-parser";
 import { getParentDir, trimSlashes, validateSafeRelPath } from "../lib/path";
+import { escapeSqlLike } from "../lib/security";
 import { isStaleRevive } from "../lib/stale-guard";
 import { formatTimex, nowMilli, nowTimex, parseDurationMs } from "../lib/time";
 import { VaultService } from "./vault-service";
@@ -92,13 +93,46 @@ export class NoteService {
     };
   }
 
+  /** 基于 rowid = note.id 维护 FTS5 索引，确保删除 O(log N) 无全表扫描 */
   private async upsertFts(uid: number, vaultId: number, noteId: number, path: string, content: string): Promise<void> {
     await this.env.DB.batch([
-      this.env.DB.prepare("DELETE FROM note_fts WHERE note_id = ? AND uid = ?").bind(noteId, uid),
+      this.env.DB.prepare("DELETE FROM note_fts WHERE rowid = ?").bind(noteId),
       this.env.DB.prepare(
-        "INSERT INTO note_fts (note_id, uid, vault_id, path, content) VALUES (?, ?, ?, ?, ?)"
-      ).bind(noteId, uid, vaultId, path, content),
+        "INSERT INTO note_fts (rowid, note_id, uid, vault_id, path, content) VALUES (?, ?, ?, ?, ?, ?)"
+      ).bind(noteId, noteId, uid, vaultId, path, content),
     ]);
+  }
+
+  /** 构造安全的 FTS5 unicode61 查询串；遇到 CJK、单字符或特殊符号时返回 null 回退到转义 LIKE */
+  private buildSafeFtsQuery(kw: string): string | null {
+    // 仅对纯 ASCII/拉丁字母数字多字词启用 FTS5 前缀匹配，确保中文任意子串查询 100% 召回
+    if (!/^[A-Za-z0-9_\s-]+$/.test(kw)) return null;
+    const tokens = kw
+      .split(/[\s-]+/)
+      .map((t) => t.trim())
+      .filter(Boolean);
+    if (tokens.length === 0 || tokens.some((t) => t.length < 2)) return null;
+    return tokens.map((t) => `"${t.replace(/"/g, '""')}"*`).join(" ");
+  }
+
+  /** 按 ID 批量查询笔记正文（每批最多 80 个，消除 WS 下行分页 N+1 查询风暴） */
+  async getContentsByIds(uid: number, noteIds: number[]): Promise<Map<number, string>> {
+    const out = new Map<number, string>();
+    const uniqueIds = Array.from(new Set(noteIds.filter((id) => id > 0)));
+    if (uniqueIds.length === 0) return out;
+    const chunkSize = 80;
+    for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+      const slice = uniqueIds.slice(i, i + chunkSize);
+      const rows = await this.env.DB.prepare(
+        `SELECT id, content FROM note WHERE uid = ? AND action != 'delete' AND id IN (${slice.map(() => "?").join(",")})`
+      )
+        .bind(uid, ...slice)
+        .all<{ id: number; content: string }>();
+      for (const r of rows.results ?? []) {
+        out.set(r.id, r.content);
+      }
+    }
+    return out;
   }
 
   async updateNoteLinks(uid: number, vaultId: number, noteId: number, content: string): Promise<void> {
@@ -135,7 +169,7 @@ export class NoteService {
     params: { vault: string; path: string; pathHash?: string; isRecycle?: boolean }
   ): Promise<NoteDTO> {
     const vaultId = await this.vaultSvc.mustGetId(uid, params.vault);
-    const ph = params.pathHash || encodeHash32(params.path);
+    const ph = params.path ? encodeHash32(params.path) : params.pathHash || "";
     const filter = params.isRecycle ? "action = 'delete'" : "action != 'delete'";
     const row = await this.env.DB.prepare(
       `SELECT * FROM note WHERE uid = ? AND vault_id = ? AND path_hash = ? AND ${filter} LIMIT 1`
@@ -147,7 +181,9 @@ export class NoteService {
   }
 
   async getById(uid: number, id: number): Promise<NoteDTO> {
-    const row = await this.env.DB.prepare("SELECT * FROM note WHERE id = ? AND uid = ?")
+    const row = await this.env.DB.prepare(
+      "SELECT * FROM note WHERE id = ? AND uid = ? AND action != 'delete'"
+    )
       .bind(id, uid)
       .first<NoteRow>();
     if (!row) throw Codes.ErrorNoteNotFound;
@@ -208,9 +244,9 @@ export class NoteService {
   ): Promise<{ isNew: boolean; note: NoteDTO }> {
     if (!validateSafeRelPath(params.path)) throw Codes.ErrorInvalidPath;
     const vault = await this.vaultSvc.getOrCreate(uid, params.vault);
-    const ph = params.pathHash || encodeHash32(params.path);
+    const ph = encodeHash32(params.path);
     const content = params.content ?? "";
-    const ch = params.contentHash || encodeHash32(content);
+    const ch = encodeHash32(content);
     const nowMs = nowMilli();
     const now = nowTimex();
     const mtime = params.mtime || nowMs;
@@ -287,8 +323,25 @@ export class NoteService {
 
       await this.upsertFts(uid, vault.id, existing.id, params.path, content);
       await this.updateNoteLinks(uid, vault.id, existing.id, content);
-      await this.historySvc.saveSnapshotIfChanged(uid, existing.id);
-      await this.vaultSvc.refreshNoteStats(uid, vault.id);
+      const nextVer = await this.historySvc.saveSnapshotIfChanged(uid, existing.id, {
+        vaultId: vault.id,
+        path: params.path,
+        content,
+        contentHash: ch,
+        contentLastSnapshot: existing.content_last_snapshot,
+        contentLastSnapshotHash: existing.content_last_snapshot_hash,
+        clientName: this.client.clientName,
+        clientType: this.client.clientType,
+        clientVersion: this.client.clientVersion,
+        updatedAt: now,
+      });
+      const wasDeleted = existing.action === "delete";
+      await this.vaultSvc.adjustNoteStats(
+        uid,
+        vault.id,
+        wasDeleted ? 1 : 0,
+        wasDeleted ? size : size - existing.size
+      );
       await this.syncLogSvc.log({
         uid,
         vaultId: vault.id,
@@ -301,8 +354,27 @@ export class NoteService {
         ...this.client,
       });
 
-      const updated = (await this.env.DB.prepare("SELECT * FROM note WHERE id = ?").bind(existing.id).first<NoteRow>())!;
-      return { isNew: false, note: this.toDTO(updated) };
+      return {
+        isNew: false,
+        note: {
+          id: existing.id,
+          action,
+          path: params.path,
+          pathHash: ph,
+          content,
+          contentHash: ch,
+          version: nextVer ?? existing.version + 1,
+          ctime,
+          mtime,
+          size,
+          clientName: this.client.clientName,
+          clientType: this.client.clientType,
+          clientVersion: this.client.clientVersion,
+          lastTime: nowMs,
+          updatedAt: now,
+          createdAt: formatTimex(existing.created_at),
+        },
+      };
     }
 
     // 新建笔记
@@ -336,8 +408,19 @@ export class NoteService {
     const newId = Number(res.meta?.last_row_id ?? 0);
     await this.upsertFts(uid, vault.id, newId, params.path, content);
     await this.updateNoteLinks(uid, vault.id, newId, content);
-    await this.historySvc.saveSnapshotIfChanged(uid, newId);
-    await this.vaultSvc.refreshNoteStats(uid, vault.id);
+    const nextVer = await this.historySvc.saveSnapshotIfChanged(uid, newId, {
+      vaultId: vault.id,
+      path: params.path,
+      content,
+      contentHash: ch,
+      contentLastSnapshot: "",
+      contentLastSnapshotHash: "",
+      clientName: this.client.clientName,
+      clientType: this.client.clientType,
+      clientVersion: this.client.clientVersion,
+      updatedAt: now,
+    });
+    await this.vaultSvc.adjustNoteStats(uid, vault.id, 1, size);
     await this.syncLogSvc.log({
       uid,
       vaultId: vault.id,
@@ -349,13 +432,32 @@ export class NoteService {
       ...this.client,
     });
 
-    const created = (await this.env.DB.prepare("SELECT * FROM note WHERE id = ?").bind(newId).first<NoteRow>())!;
-    return { isNew: true, note: this.toDTO(created) };
+    return {
+      isNew: true,
+      note: {
+        id: newId,
+        action: "create",
+        path: params.path,
+        pathHash: ph,
+        content,
+        contentHash: ch,
+        version: nextVer ?? 1,
+        ctime,
+        mtime,
+        size,
+        clientName: this.client.clientName,
+        clientType: this.client.clientType,
+        clientVersion: this.client.clientVersion,
+        lastTime: nowMs,
+        updatedAt: now,
+        createdAt: now,
+      },
+    };
   }
 
   async delete(uid: number, params: { vault: string; path: string; pathHash?: string }): Promise<NoteDTO> {
     const vaultId = await this.vaultSvc.mustGetId(uid, params.vault);
-    const ph = params.pathHash || encodeHash32(params.path);
+    const ph = params.path ? encodeHash32(params.path) : params.pathHash || "";
     const existing = await this.getAllRowByPathHash(uid, vaultId, ph);
 
     if (!existing) {
@@ -391,13 +493,13 @@ export class NoteService {
          SET action = 'delete', rename = 0, client_name = ?, client_type = ?, client_version = ?, updated_timestamp = ?, updated_at = ?
          WHERE id = ? AND uid = ?`
       ).bind(this.client.clientName, this.client.clientType, this.client.clientVersion, nowMs, now, existing.id, uid),
-      this.env.DB.prepare("DELETE FROM note_fts WHERE note_id = ? AND uid = ?").bind(existing.id, uid),
+      this.env.DB.prepare("DELETE FROM note_fts WHERE rowid = ?").bind(existing.id),
       this.env.DB.prepare(
         "UPDATE user_share SET status = 2, updated_at = ? WHERE uid = ? AND res_type = 'note' AND res_id = ? AND status = 1"
       ).bind(now, uid, existing.id),
     ]);
 
-    await this.vaultSvc.refreshNoteStats(uid, vaultId);
+    await this.vaultSvc.adjustNoteStats(uid, vaultId, -1, -existing.size);
     await this.syncLogSvc.log({
       uid,
       vaultId,
@@ -415,7 +517,7 @@ export class NoteService {
 
   async restore(uid: number, params: { vault: string; path: string; pathHash?: string }): Promise<NoteDTO> {
     const vaultId = await this.vaultSvc.mustGetId(uid, params.vault);
-    const ph = params.pathHash || encodeHash32(params.path);
+    const ph = params.path ? encodeHash32(params.path) : params.pathHash || "";
     const row = await this.getAllRowByPathHash(uid, vaultId, ph);
     if (!row || row.action !== "delete") throw Codes.ErrorNoteNotFound;
 
@@ -432,7 +534,7 @@ export class NoteService {
 
     await this.upsertFts(uid, vaultId, row.id, row.path, row.content);
     await this.updateNoteLinks(uid, vaultId, row.id, row.content);
-    await this.vaultSvc.refreshNoteStats(uid, vaultId);
+    await this.vaultSvc.adjustNoteStats(uid, vaultId, 1, row.size);
     await this.syncLogSvc.log({
       uid,
       vaultId,
@@ -459,8 +561,8 @@ export class NoteService {
     }
 
     const vaultId = await this.vaultSvc.mustGetId(uid, params.vault);
-    const newPh = params.pathHash || encodeHash32(newPath);
-    const oldPh = params.oldPathHash || encodeHash32(oldPath);
+    const newPh = encodeHash32(newPath);
+    const oldPh = oldPath ? encodeHash32(oldPath) : params.oldPathHash || "";
 
     const existTarget = await this.getAllRowByPathHash(uid, vaultId, newPh);
     if (existTarget && existTarget.action !== "delete") {
@@ -478,24 +580,23 @@ export class NoteService {
     const now = nowTimex();
     const newFid = await this.folderSvc.ensurePathFid(uid, vaultId, getParentDir(newPath));
 
-    await this.env.DB.prepare(
+    const markOldDeleted = this.env.DB.prepare(
       `UPDATE note
        SET action = 'delete', rename = 1, client_name = ?, client_type = ?, client_version = ?, updated_timestamp = ?, updated_at = ?
        WHERE id = ? AND uid = ?`
-    )
-      .bind(this.client.clientName, this.client.clientType, this.client.clientVersion, nowMs, now, oldRow.id, uid)
-      .run();
+    ).bind(this.client.clientName, this.client.clientType, this.client.clientVersion, nowMs, now, oldRow.id, uid);
 
     let newId: number;
     if (existTarget) {
-      await this.env.DB.prepare(
-        `UPDATE note
-         SET action = 'create', rename = 0, path = ?, path_hash = ?, fid = ?, content = ?, content_hash = ?,
-             content_last_snapshot = ?, content_last_snapshot_hash = ?, size = ?, ctime = ?, mtime = ?, version = ?,
-             client_name = ?, client_type = ?, client_version = ?, updated_timestamp = ?, updated_at = ?
-         WHERE id = ? AND uid = ?`
-      )
-        .bind(
+      await this.env.DB.batch([
+        markOldDeleted,
+        this.env.DB.prepare(
+          `UPDATE note
+           SET action = 'create', rename = 0, path = ?, path_hash = ?, fid = ?, content = ?, content_hash = ?,
+               content_last_snapshot = ?, content_last_snapshot_hash = ?, size = ?, ctime = ?, mtime = ?, version = ?,
+               client_name = ?, client_type = ?, client_version = ?, updated_timestamp = ?, updated_at = ?
+           WHERE id = ? AND uid = ?`
+        ).bind(
           newPath,
           newPh,
           newFid,
@@ -514,17 +615,27 @@ export class NoteService {
           now,
           existTarget.id,
           uid
-        )
-        .run();
+        ),
+        this.env.DB.prepare("DELETE FROM note_fts WHERE rowid = ?").bind(oldRow.id),
+        this.env.DB.prepare("UPDATE note_history SET note_id = ? WHERE uid = ? AND note_id = ?").bind(
+          existTarget.id,
+          uid,
+          oldRow.id
+        ),
+        this.env.DB.prepare(
+          "UPDATE user_share SET res_id = ?, updated_at = ? WHERE uid = ? AND res_type = 'note' AND res_id = ?"
+        ).bind(existTarget.id, now, uid, oldRow.id),
+      ]);
       newId = existTarget.id;
     } else {
-      const res = await this.env.DB.prepare(
-        `INSERT INTO note
-          (uid, vault_id, action, rename, fid, path, path_hash, content, content_hash, content_last_snapshot, content_last_snapshot_hash,
-           version, client_name, client_type, client_version, size, ctime, mtime, updated_timestamp, created_at, updated_at)
-         VALUES (?, ?, 'create', 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-        .bind(
+      const results = await this.env.DB.batch([
+        markOldDeleted,
+        this.env.DB.prepare(
+          `INSERT INTO note
+            (uid, vault_id, action, rename, fid, path, path_hash, content, content_hash, content_last_snapshot, content_last_snapshot_hash,
+             version, client_name, client_type, client_version, size, ctime, mtime, updated_timestamp, created_at, updated_at)
+           VALUES (?, ?, 'create', 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).bind(
           uid,
           vaultId,
           newFid,
@@ -544,22 +655,21 @@ export class NoteService {
           nowMs,
           now,
           now
-        )
-        .run();
-      newId = Number(res.meta?.last_row_id ?? 0);
+        ),
+      ]);
+      newId = Number((results[1] as { meta?: { last_row_id?: number } })?.meta?.last_row_id ?? 0);
+      await this.env.DB.batch([
+        this.env.DB.prepare("DELETE FROM note_fts WHERE rowid = ?").bind(oldRow.id),
+        this.env.DB.prepare("UPDATE note_history SET note_id = ? WHERE uid = ? AND note_id = ?").bind(
+          newId,
+          uid,
+          oldRow.id
+        ),
+        this.env.DB.prepare(
+          "UPDATE user_share SET res_id = ?, updated_at = ? WHERE uid = ? AND res_type = 'note' AND res_id = ?"
+        ).bind(newId, now, uid, oldRow.id),
+      ]);
     }
-
-    // 迁移历史版本、分享记录、FTS 与双链
-    await this.env.DB.batch([
-      this.env.DB.prepare("DELETE FROM note_fts WHERE note_id = ? AND uid = ?").bind(oldRow.id, uid),
-      this.env.DB.prepare("UPDATE note_history SET note_id = ? WHERE uid = ? AND note_id = ?").bind(newId, uid, oldRow.id),
-      this.env.DB.prepare("UPDATE user_share SET res_id = ?, updated_at = ? WHERE uid = ? AND res_type = 'note' AND res_id = ?").bind(
-        newId,
-        now,
-        uid,
-        oldRow.id
-      ),
-    ]);
     await this.upsertFts(uid, vaultId, newId, newPath, oldRow.content);
     await this.updateNoteLinks(uid, vaultId, newId, oldRow.content);
     await this.vaultSvc.refreshNoteStats(uid, vaultId);
@@ -608,28 +718,36 @@ export class NoteService {
       where.push("action != 'delete'");
     }
 
-    if (params.paths) {
-      const pathList = params.paths
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean);
-      if (pathList.length > 0) {
-        where.push(`path IN (${pathList.map(() => "?").join(",")})`);
-        binds.push(...pathList);
-      }
-    }
+    const pathList = params.paths
+      ? Array.from(
+          new Set(
+            params.paths
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean)
+          )
+        )
+      : [];
 
     const kw = (params.keyword ?? "").trim();
     if (kw) {
       const searchContent = params.searchContent || params.searchMode === "content";
       if (searchContent) {
-        // 优先尝试 FTS5，回退到 LIKE 精确子串匹配（保证中文短词 100% 召回）
-        const like = `%${kw}%`;
-        where.push("(path LIKE ? OR content LIKE ?)");
-        binds.push(like, like);
+        const ftsQuery =
+          this.config.app.ftsEnabled && !params.isRecycle
+            ? this.buildSafeFtsQuery(kw)
+            : null;
+        if (ftsQuery) {
+          where.push("id IN (SELECT rowid FROM note_fts WHERE note_fts MATCH ?)");
+          binds.push(ftsQuery);
+        } else {
+          const escapedLike = `%${escapeSqlLike(kw)}%`;
+          where.push("(path LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\')");
+          binds.push(escapedLike, escapedLike);
+        }
       } else {
-        where.push("path LIKE ?");
-        binds.push(`%${kw}%`);
+        where.push("path LIKE ? ESCAPE '\\'");
+        binds.push(`%${escapeSqlLike(kw)}%`);
       }
     }
 
@@ -643,6 +761,52 @@ export class NoteService {
     };
     const sortCol = sortColMap[params.sortBy ?? ""] ?? "mtime";
     const sortDir = params.sortOrder?.toLowerCase() === "asc" ? "ASC" : "DESC";
+
+    // 当 paths 过滤超 80 项时分块查询，防止触发 D1 单句 100 绑定参数上限
+    if (pathList.length > 80) {
+      const allMatched: NoteRow[] = [];
+      const seenIds = new Set<number>();
+      for (let i = 0; i < pathList.length; i += 80) {
+        const slice = pathList.slice(i, i + 80);
+        const chunkWhere = [...where, `path IN (${slice.map(() => "?").join(",")})`].join(" AND ");
+        const res = await this.env.DB.prepare(
+          `SELECT id, uid, vault_id, action, rename, fid, path, path_hash, '' AS content, content_hash,
+                  '' AS content_last_snapshot, '' AS content_last_snapshot_hash, version, client_name,
+                  client_type, client_version, size, ctime, mtime, updated_timestamp, created_at, updated_at
+           FROM note WHERE ${chunkWhere}`
+        )
+          .bind(...binds, ...slice)
+          .all<NoteRow>();
+        for (const r of res.results ?? []) {
+          if (!seenIds.has(r.id)) {
+            seenIds.add(r.id);
+            allMatched.push(r);
+          }
+        }
+      }
+      const dir = sortDir === "ASC" ? 1 : -1;
+      allMatched.sort((a, b) => {
+        const av = a[sortCol as keyof NoteRow];
+        const bv = b[sortCol as keyof NoteRow];
+        if (typeof av === "number" && typeof bv === "number") return (av - bv) * dir;
+        return String(av ?? "").localeCompare(String(bv ?? "")) * dir;
+      });
+      const paged = allMatched.slice(pager.offset, pager.offset + pager.pageSize);
+      return {
+        list: paged.map((r) => this.toNoContentDTO(r)),
+        pager: {
+          page: pager.page,
+          pageSize: pager.pageSize,
+          totalRows: allMatched.length,
+        },
+      };
+    }
+
+    if (pathList.length > 0) {
+      where.push(`path IN (${pathList.map(() => "?").join(",")})`);
+      binds.push(...pathList);
+    }
+
     const whereSql = where.join(" AND ");
 
     const cnt = await this.env.DB.prepare(`SELECT COUNT(*) AS cnt FROM note WHERE ${whereSql}`)
@@ -762,7 +926,7 @@ export class NoteService {
   async recycleClear(uid: number, params: { vault: string; path?: string; pathHash?: string }): Promise<void> {
     const vaultId = await this.vaultSvc.mustGetId(uid, params.vault);
     if (params.path || params.pathHash) {
-      const ph = params.pathHash || encodeHash32(params.path ?? "");
+      const ph = params.path ? encodeHash32(params.path) : params.pathHash || "";
       const row = await this.env.DB.prepare(
         "SELECT id FROM note WHERE uid = ? AND vault_id = ? AND path_hash = ? AND action = 'delete' LIMIT 1"
       )
@@ -770,6 +934,7 @@ export class NoteService {
         .first<{ id: number }>();
       if (!row) return;
       await this.env.DB.batch([
+        this.env.DB.prepare("DELETE FROM note_fts WHERE rowid = ?").bind(row.id),
         this.env.DB.prepare("DELETE FROM note_history WHERE uid = ? AND note_id = ?").bind(uid, row.id),
         this.env.DB.prepare("DELETE FROM note_link WHERE uid = ? AND source_note_id = ?").bind(uid, row.id),
         this.env.DB.prepare("DELETE FROM note WHERE id = ? AND uid = ?").bind(row.id, uid),
@@ -777,17 +942,37 @@ export class NoteService {
       return;
     }
 
-    const rows = await this.env.DB.prepare(
-      "SELECT id FROM note WHERE uid = ? AND vault_id = ? AND action = 'delete'"
-    )
-      .bind(uid, vaultId)
-      .all<{ id: number }>();
-    for (const r of rows.results ?? []) {
-      await this.env.DB.batch([
-        this.env.DB.prepare("DELETE FROM note_history WHERE uid = ? AND note_id = ?").bind(uid, r.id),
-        this.env.DB.prepare("DELETE FROM note_link WHERE uid = ? AND source_note_id = ?").bind(uid, r.id),
-        this.env.DB.prepare("DELETE FROM note WHERE id = ? AND uid = ?").bind(r.id, uid),
-      ]);
+    // 分批清理回收站笔记（每批 200 条、按 80 ID 分片 IN 删除），避免大回收站打爆 D1 子请求数
+    const BATCH_LIMIT = 200;
+    const IN_CHUNK = 80;
+    while (true) {
+      const rows = await this.env.DB.prepare(
+        "SELECT id FROM note WHERE uid = ? AND vault_id = ? AND action = 'delete' LIMIT ?"
+      )
+        .bind(uid, vaultId, BATCH_LIMIT)
+        .all<{ id: number }>();
+      const ids = (rows.results ?? []).map((r) => r.id);
+      if (ids.length === 0) break;
+
+      for (let i = 0; i < ids.length; i += IN_CHUNK) {
+        const slice = ids.slice(i, i + IN_CHUNK);
+        const placeholders = slice.map(() => "?").join(",");
+        await this.env.DB.batch([
+          this.env.DB.prepare(`DELETE FROM note_fts WHERE rowid IN (${placeholders})`).bind(...slice),
+          this.env.DB.prepare(
+            `DELETE FROM note_history WHERE uid = ? AND note_id IN (${placeholders})`
+          ).bind(uid, ...slice),
+          this.env.DB.prepare(
+            `DELETE FROM note_link WHERE uid = ? AND source_note_id IN (${placeholders})`
+          ).bind(uid, ...slice),
+          this.env.DB.prepare(`DELETE FROM note WHERE uid = ? AND id IN (${placeholders})`).bind(
+            uid,
+            ...slice
+          ),
+        ]);
+      }
+
+      if (ids.length < BATCH_LIMIT) break;
     }
   }
 
@@ -826,19 +1011,37 @@ export class NoteService {
     const ms = parseDurationMs(retentionStr, 90 * 86400 * 1000);
     if (ms <= 0) return 0;
     const cutoff = Date.now() - ms;
-    const rows = await this.env.DB.prepare(
-      "SELECT id, uid FROM note WHERE action = 'delete' AND updated_timestamp > 0 AND updated_timestamp < ?"
-    )
-      .bind(cutoff)
-      .all<{ id: number; uid: number }>();
-    const list = rows.results ?? [];
-    for (const r of list) {
-      await this.env.DB.batch([
-        this.env.DB.prepare("DELETE FROM note_history WHERE uid = ? AND note_id = ?").bind(r.uid, r.id),
-        this.env.DB.prepare("DELETE FROM note_link WHERE uid = ? AND source_note_id = ?").bind(r.uid, r.id),
-        this.env.DB.prepare("DELETE FROM note WHERE id = ?").bind(r.id),
-      ]);
+    const BATCH_LIMIT = 200;
+    const IN_CHUNK = 80;
+    let totalCleaned = 0;
+
+    for (let round = 0; round < 10; round++) {
+      const rows = await this.env.DB.prepare(
+        "SELECT id FROM note WHERE action = 'delete' AND updated_timestamp > 0 AND updated_timestamp < ? LIMIT ?"
+      )
+        .bind(cutoff, BATCH_LIMIT)
+        .all<{ id: number }>();
+      const ids = (rows.results ?? []).map((r) => r.id);
+      if (ids.length === 0) break;
+
+      for (let i = 0; i < ids.length; i += IN_CHUNK) {
+        const slice = ids.slice(i, i + IN_CHUNK);
+        const placeholders = slice.map(() => "?").join(",");
+        await this.env.DB.batch([
+          this.env.DB.prepare(`DELETE FROM note_fts WHERE rowid IN (${placeholders})`).bind(...slice),
+          this.env.DB.prepare(`DELETE FROM note_history WHERE note_id IN (${placeholders})`).bind(
+            ...slice
+          ),
+          this.env.DB.prepare(
+            `DELETE FROM note_link WHERE source_note_id IN (${placeholders})`
+          ).bind(...slice),
+          this.env.DB.prepare(`DELETE FROM note WHERE id IN (${placeholders})`).bind(...slice),
+        ]);
+      }
+
+      totalCleaned += ids.length;
+      if (ids.length < BATCH_LIMIT) break;
     }
-    return list.length;
+    return totalCleaned;
   }
 }

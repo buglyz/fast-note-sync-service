@@ -4,11 +4,17 @@ import path from "node:path";
 import type { D1Database, R2Bucket, DurableObjectNamespace } from "@cloudflare/workers-types";
 import type { Env } from "../../src/types/env";
 
-/** 基于 Node 24 原生 node:sqlite 的本地内存 D1 模拟器，用于全链路 SQL 集成测试 */
+/** 基于 Node 24 原生 node:sqlite 的本地内存 D1 模拟器，用于全链路 SQL 集成测试（加载全部迁移并模拟原子 batch 事务） */
 export function createMockD1(): D1Database {
   const db = new DatabaseSync(":memory:");
-  const initSql = fs.readFileSync(path.resolve("migrations/0001_init.sql"), "utf8");
-  db.exec(initSql);
+  const migrationsDir = path.resolve("migrations");
+  const migrationFiles = fs
+    .readdirSync(migrationsDir)
+    .filter((f) => f.endsWith(".sql"))
+    .sort();
+  for (const file of migrationFiles) {
+    db.exec(fs.readFileSync(path.join(migrationsDir, file), "utf8"));
+  }
 
   const makeStmt = (sql: string, bound: unknown[] = []) => {
     const stmtObj = {
@@ -50,11 +56,22 @@ export function createMockD1(): D1Database {
       return makeStmt(sql);
     },
     async batch(stmts: { run: () => Promise<unknown> }[]) {
-      const results = [];
-      for (const s of stmts) {
-        results.push(await s.run());
+      db.exec("BEGIN");
+      try {
+        const results = [];
+        for (const s of stmts) {
+          results.push(await s.run());
+        }
+        db.exec("COMMIT");
+        return results;
+      } catch (err) {
+        try {
+          db.exec("ROLLBACK");
+        } catch {
+          // ignore rollback error
+        }
+        throw err;
       }
-      return results;
     },
     async exec(sql: string) {
       db.exec(sql);
@@ -66,11 +83,26 @@ export function createMockD1(): D1Database {
   } as unknown as D1Database;
 }
 
-/** 内存 R2 模拟器（支持 put / get + range / head / delete） */
-export function createMockR2(): R2Bucket {
-  const store = new Map<string, { bytes: Uint8Array; contentType?: string }>();
+/** 内存 R2 模拟器（支持 put / get + range / head / delete / list） */
+export function createMockR2(): R2Bucket & {
+  _setUploadedAt?: (key: string, date: Date) => void;
+  _getCount?: () => number;
+  _keys?: () => string[];
+} {
+  const store = new Map<string, { bytes: Uint8Array; contentType?: string; uploaded: Date }>();
+  let getCount = 0;
 
   return {
+    _setUploadedAt(key: string, date: Date) {
+      const item = store.get(key);
+      if (item) item.uploaded = date;
+    },
+    _getCount() {
+      return getCount;
+    },
+    _keys() {
+      return Array.from(store.keys());
+    },
     async put(key: string, value: ArrayBuffer | Uint8Array | string | ReadableStream, opts?: { httpMetadata?: { contentType?: string } }) {
       let bytes: Uint8Array;
       if (typeof value === "string") {
@@ -97,15 +129,17 @@ export function createMockR2(): R2Bucket {
           offset += c.byteLength;
         }
       }
-      store.set(key, { bytes, contentType: opts?.httpMetadata?.contentType });
-      return { key, size: bytes.byteLength };
+      const uploaded = new Date();
+      store.set(key, { bytes, contentType: opts?.httpMetadata?.contentType, uploaded });
+      return { key, size: bytes.byteLength, uploaded };
     },
     async head(key: string) {
       const item = store.get(key);
       if (!item) return null;
-      return { key, size: item.bytes.byteLength };
+      return { key, size: item.bytes.byteLength, uploaded: item.uploaded };
     },
     async get(key: string, opts?: { range?: { offset?: number; length?: number } }) {
+      getCount++;
       const item = store.get(key);
       if (!item) return null;
       const offset = opts?.range?.offset ?? 0;
@@ -114,6 +148,7 @@ export function createMockR2(): R2Bucket {
       return {
         key,
         size: slice.byteLength,
+        uploaded: item.uploaded,
         body: new ReadableStream({
           start(controller) {
             controller.enqueue(slice);
@@ -125,19 +160,47 @@ export function createMockR2(): R2Bucket {
         },
       };
     },
+    async list(opts?: { prefix?: string; limit?: number; cursor?: string }) {
+      const prefix = opts?.prefix ?? "";
+      const limit = opts?.limit ?? 1000;
+      const start = opts?.cursor ? Number.parseInt(opts.cursor, 10) || 0 : 0;
+      const matched = Array.from(store.entries())
+        .filter(([k]) => k.startsWith(prefix))
+        .sort(([a], [b]) => a.localeCompare(b));
+      const slice = matched.slice(start, start + limit);
+      const truncated = start + limit < matched.length;
+      return {
+        objects: slice.map(([key, item]) => ({
+          key,
+          size: item.bytes.byteLength,
+          uploaded: item.uploaded,
+        })),
+        truncated,
+        cursor: truncated ? String(start + limit) : undefined,
+        delimitedPrefixes: [],
+      };
+    },
     async delete(key: string | string[]) {
       const keys = Array.isArray(key) ? key : [key];
       for (const k of keys) store.delete(k);
     },
-  } as unknown as R2Bucket;
+  } as unknown as R2Bucket & {
+    _setUploadedAt?: (key: string, date: Date) => void;
+    _getCount?: () => number;
+    _keys?: () => string[];
+  };
 }
 
 export function createMockEnv(): {
   env: Env;
   broadcasts: { uid: number; action: string; res: unknown }[];
+  kickedUsers: { uid: number; exceptTokenId?: number }[];
+  tokenScopeUpdates: { uid: number; tokenId: number; scope: string; vaults?: string }[];
   schedulerSyncs: number;
 } {
   const broadcasts: { uid: number; action: string; res: unknown }[] = [];
+  const kickedUsers: { uid: number; exceptTokenId?: number }[] = [];
+  const tokenScopeUpdates: { uid: number; tokenId: number; scope: string; vaults?: string }[] = [];
   const state = { schedulerSyncs: 0 };
   const fakeSyncHub = {
     idFromName: () => ({ toString: () => "default" }),
@@ -146,6 +209,14 @@ export function createMockEnv(): {
         const url = typeof input === "string" ? input : input.toString();
         if (url.includes("/internal/broadcast") && init?.body) {
           broadcasts.push(JSON.parse(String(init.body)));
+          return Response.json({ ok: true });
+        }
+        if (url.includes("/internal/user/kick") && init?.body) {
+          kickedUsers.push(JSON.parse(String(init.body)));
+          return Response.json({ ok: true });
+        }
+        if (url.includes("/internal/token/scope") && init?.body) {
+          tokenScopeUpdates.push(JSON.parse(String(init.body)));
           return Response.json({ ok: true });
         }
         if (url.includes("/internal/scheduler/sync")) {
@@ -183,6 +254,8 @@ export function createMockEnv(): {
   return {
     env,
     broadcasts,
+    kickedUsers,
+    tokenScopeUpdates,
     get schedulerSyncs() {
       return state.schedulerSyncs;
     },

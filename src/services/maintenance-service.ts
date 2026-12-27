@@ -1,10 +1,12 @@
 import { loadRuntimeConfig, type Env } from "../types/env";
 import { parseTimexUtcMs } from "../lib/cron";
-import { formatTimex } from "../lib/time";
+import { formatTimex, parseDurationMs } from "../lib/time";
 import { BackupService } from "./backup-service";
 import { FileService } from "./file-service";
+import { GitSyncService } from "./git-sync-service";
 import { NoteService } from "./note-service";
 import { SyncLogService } from "./sync-log-service";
+import { TokenService } from "./token-service";
 
 /** 每日数据留存清理周期（24 小时） */
 export const MAINTENANCE_INTERVAL_MS = 24 * 60 * 60 * 1000;
@@ -27,6 +29,10 @@ export interface MaintenanceRunResult {
   notesCleaned: number;
   filesCleaned: number;
   logsCleaned: number;
+  tokenLogsCleaned: number;
+  backupHistoriesCleaned: number;
+  gitHistoriesCleaned: number;
+  tempUploadsCleaned: number;
   cleanupRan: boolean;
 }
 
@@ -42,6 +48,42 @@ export interface NextAlarmPlan {
   nextMaintenanceAt: string;
 }
 
+/** 扫描并清理 R2 中超时的孤立分片对象（temp/uploads/*） */
+async function cleanupOrphanR2TempUploads(
+  env: Env,
+  timeoutStr: string,
+  nowMs: number
+): Promise<number> {
+  if (typeof env.BUCKET.list !== "function") return 0;
+  const ttlMs = parseDurationMs(timeoutStr, 24 * 60 * 60 * 1000);
+  const cutoffMs = nowMs - Math.max(60_000, ttlMs);
+  let cursor: string | undefined;
+  let cleaned = 0;
+
+  for (let page = 0; page < 5; page++) {
+    const listed = await env.BUCKET.list({
+      prefix: "temp/uploads/",
+      limit: 200,
+      ...(cursor ? { cursor } : {}),
+    });
+    const expiredKeys: string[] = [];
+    for (const obj of listed.objects ?? []) {
+      const uploadedMs =
+        obj.uploaded instanceof Date ? obj.uploaded.getTime() : Number(obj.uploaded ?? 0);
+      if (uploadedMs > 0 && uploadedMs < cutoffMs) {
+        expiredKeys.push(obj.key);
+      }
+    }
+    if (expiredKeys.length > 0) {
+      await env.BUCKET.delete(expiredKeys).catch(() => {});
+      cleaned += expiredKeys.length;
+    }
+    if (!listed.truncated || !listed.cursor) break;
+    cursor = listed.cursor;
+  }
+  return cleaned;
+}
+
 /**
  * 执行定时维护任务（供 Durable Object alarm 与可选 Cron Triggers 复用）
  */
@@ -53,9 +95,8 @@ export async function runScheduledMaintenance(
   const nowMs = options?.nowMs ?? Date.now();
   const runCleanup = options?.runCleanup !== false;
 
-  const backupPromise = new BackupService(env, config)
-    .runDueBackups(nowMs)
-    .catch(() => 0);
+  const backupSvc = new BackupService(env, config);
+  const backupPromise = backupSvc.runDueBackups(nowMs).catch(() => 0);
 
   if (!runCleanup) {
     const backupsExecuted = await backupPromise;
@@ -64,15 +105,32 @@ export async function runScheduledMaintenance(
       notesCleaned: 0,
       filesCleaned: 0,
       logsCleaned: 0,
+      tokenLogsCleaned: 0,
+      backupHistoriesCleaned: 0,
+      gitHistoriesCleaned: 0,
+      tempUploadsCleaned: 0,
       cleanupRan: false,
     };
   }
 
-  const [backupsRes, notesRes, filesRes, logsRes] = await Promise.allSettled([
+  const [
+    backupsRes,
+    notesRes,
+    filesRes,
+    logsRes,
+    tokenLogsRes,
+    backupHistRes,
+    gitHistRes,
+    tempUploadsRes,
+  ] = await Promise.allSettled([
     backupPromise,
     new NoteService(env, config).cleanupExpiredSoftDeletes(config.app.softDeleteRetentionTime),
     new FileService(env, config).cleanupExpiredSoftDeletes(config.app.softDeleteRetentionTime),
     new SyncLogService(env).cleanupExpired(config.app.syncLogRetentionTime),
+    new TokenService(env, config).cleanupExpiredLogs(config.app.syncLogRetentionTime),
+    backupSvc.cleanupExpiredHistory(30),
+    new GitSyncService(env, config).cleanupExpiredHistory(30),
+    cleanupOrphanR2TempUploads(env, config.app.uploadSessionTimeout, nowMs),
   ]);
 
   return {
@@ -80,6 +138,10 @@ export async function runScheduledMaintenance(
     notesCleaned: notesRes.status === "fulfilled" ? notesRes.value : 0,
     filesCleaned: filesRes.status === "fulfilled" ? filesRes.value : 0,
     logsCleaned: logsRes.status === "fulfilled" ? logsRes.value : 0,
+    tokenLogsCleaned: tokenLogsRes.status === "fulfilled" ? tokenLogsRes.value : 0,
+    backupHistoriesCleaned: backupHistRes.status === "fulfilled" ? backupHistRes.value : 0,
+    gitHistoriesCleaned: gitHistRes.status === "fulfilled" ? gitHistRes.value : 0,
+    tempUploadsCleaned: tempUploadsRes.status === "fulfilled" ? tempUploadsRes.value : 0,
     cleanupRan: true,
   };
 }

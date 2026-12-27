@@ -2,6 +2,7 @@ import type { AppConfig, Env } from "../types/env";
 import { Codes } from "../lib/code";
 import { encodeHash32, utf8ByteLength } from "../lib/hash";
 import { validateSafeRelPath } from "../lib/path";
+import { escapeSqlLike } from "../lib/security";
 import { formatTimex, nowMilli, nowTimex } from "../lib/time";
 import { VaultService } from "./vault-service";
 import { SyncLogService } from "./sync-log-service";
@@ -56,7 +57,7 @@ export class SettingService {
 
   async get(uid: number, params: { vault: string; path?: string; pathHash?: string }): Promise<SettingDTO> {
     const vaultId = await this.vaultSvc.mustGetId(uid, params.vault);
-    const ph = params.pathHash || (params.path ? encodeHash32(params.path) : "");
+    const ph = params.path ? encodeHash32(params.path) : params.pathHash || "";
     if (!ph) throw Codes.ErrorInvalidParams;
     const row = await this.env.DB.prepare(
       "SELECT * FROM setting WHERE uid = ? AND vault_id = ? AND path_hash = ? AND action != 'delete' LIMIT 1"
@@ -104,9 +105,9 @@ export class SettingService {
   ): Promise<{ isNew: boolean; setting: SettingDTO }> {
     if (!validateSafeRelPath(params.path)) throw Codes.ErrorInvalidPath;
     const vault = await this.vaultSvc.getOrCreate(uid, params.vault);
-    const ph = params.pathHash || encodeHash32(params.path);
+    const ph = encodeHash32(params.path);
     const content = params.content ?? "";
-    const ch = params.contentHash || encodeHash32(content);
+    const ch = encodeHash32(content);
     const nowMs = nowMilli();
     const now = nowTimex();
     const mtime = params.mtime || nowMs;
@@ -175,7 +176,7 @@ export class SettingService {
 
   async delete(uid: number, params: { vault: string; path: string; pathHash?: string }): Promise<SettingDTO> {
     const vaultId = await this.vaultSvc.mustGetId(uid, params.vault);
-    const ph = params.pathHash || encodeHash32(params.path);
+    const ph = params.path ? encodeHash32(params.path) : params.pathHash || "";
     const existing = await this.env.DB.prepare(
       "SELECT * FROM setting WHERE uid = ? AND vault_id = ? AND path_hash = ? LIMIT 1"
     )
@@ -230,8 +231,8 @@ export class SettingService {
       throw Codes.ErrorInvalidPath;
     }
     const vaultId = await this.vaultSvc.mustGetId(uid, params.vault);
-    const oldPh = params.oldPathHash || encodeHash32(params.oldPath);
-    const newPh = params.newPathHash || encodeHash32(params.newPath);
+    const oldPh = encodeHash32(params.oldPath);
+    const newPh = encodeHash32(params.newPath);
 
     const oldRow = await this.env.DB.prepare(
       "SELECT * FROM setting WHERE uid = ? AND vault_id = ? AND path_hash = ? AND action != 'delete' LIMIT 1"
@@ -240,21 +241,84 @@ export class SettingService {
       .first<SettingRow>();
     if (!oldRow) throw Codes.ErrorSettingNotFound;
 
-    const oldSetting = await this.delete(uid, { vault: params.vault, path: params.oldPath, pathHash: oldPh });
-    const { setting: newSetting } = await this.modifyOrCreate(
+    const existTarget = await this.env.DB.prepare(
+      "SELECT * FROM setting WHERE uid = ? AND vault_id = ? AND path_hash = ? LIMIT 1"
+    )
+      .bind(uid, vaultId, newPh)
+      .first<SettingRow>();
+
+    const nowMs = nowMilli();
+    const now = nowTimex();
+    const markOldDeleted = this.env.DB.prepare(
+      "UPDATE setting SET action = 'delete', rename = 1, updated_timestamp = ?, updated_at = ? WHERE id = ? AND uid = ?"
+    ).bind(nowMs, now, oldRow.id, uid);
+
+    let newId: number;
+    if (existTarget) {
+      await this.env.DB.batch([
+        markOldDeleted,
+        this.env.DB.prepare(
+          `UPDATE setting
+           SET action = 'create', rename = 0, path = ?, path_hash = ?, content = ?, content_hash = ?, size = ?,
+               ctime = ?, mtime = ?, updated_timestamp = ?, updated_at = ?
+           WHERE id = ? AND uid = ?`
+        ).bind(
+          params.newPath,
+          newPh,
+          oldRow.content,
+          oldRow.content_hash,
+          oldRow.size,
+          oldRow.ctime,
+          oldRow.mtime,
+          nowMs,
+          now,
+          existTarget.id,
+          uid
+        ),
+      ]);
+      newId = existTarget.id;
+    } else {
+      const results = await this.env.DB.batch([
+        markOldDeleted,
+        this.env.DB.prepare(
+          `INSERT INTO setting
+            (uid, vault_id, action, rename, path, path_hash, content, content_hash, size, ctime, mtime, updated_timestamp, created_at, updated_at)
+           VALUES (?, ?, 'create', 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).bind(
+          uid,
+          vaultId,
+          params.newPath,
+          newPh,
+          oldRow.content,
+          oldRow.content_hash,
+          oldRow.size,
+          oldRow.ctime,
+          oldRow.mtime,
+          nowMs,
+          now,
+          now
+        ),
+      ]);
+      newId = Number((results[1] as { meta?: { last_row_id?: number } })?.meta?.last_row_id ?? 0);
+    }
+
+    await this.syncLogSvc.log({
       uid,
-      {
-        vault: params.vault,
-        path: params.newPath,
-        pathHash: newPh,
-        content: oldRow.content,
-        contentHash: oldRow.content_hash,
-        ctime: oldRow.ctime,
-        mtime: oldRow.mtime,
-      },
-      false
-    );
-    return { oldSetting, newSetting };
+      vaultId,
+      type: "setting",
+      action: "rename",
+      changedFields: "path",
+      path: params.newPath,
+      pathHash: newPh,
+      size: oldRow.size,
+      ...this.client,
+    });
+
+    const [updatedOld, updatedNew] = await Promise.all([
+      this.env.DB.prepare("SELECT * FROM setting WHERE id = ?").bind(oldRow.id).first<SettingRow>(),
+      this.env.DB.prepare("SELECT * FROM setting WHERE id = ?").bind(newId).first<SettingRow>(),
+    ]);
+    return { oldSetting: this.toDTO(updatedOld!), newSetting: this.toDTO(updatedNew!) };
   }
 
   async clearByVault(uid: number, vault: string): Promise<void> {
@@ -275,8 +339,8 @@ export class SettingService {
     const where: string[] = ["uid = ?", "vault_id = ?", "action != 'delete'"];
     const binds: unknown[] = [uid, vaultId];
     if (params.keyword?.trim()) {
-      where.push("path LIKE ?");
-      binds.push(`%${params.keyword.trim()}%`);
+      where.push("path LIKE ? ESCAPE '\\'");
+      binds.push(`%${escapeSqlLike(params.keyword.trim())}%`);
     }
     const whereSql = where.join(" AND ");
 

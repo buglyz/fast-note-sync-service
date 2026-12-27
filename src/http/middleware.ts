@@ -1,5 +1,5 @@
 import type { MiddlewareHandler } from "hono";
-import { loadRuntimeConfig, SERVER_VERSION, type Env } from "../types/env";
+import { buildConfigFromEnv, loadRuntimeConfig, SERVER_VERSION, type Env } from "../types/env";
 import { Codes, isAppCode } from "../lib/code";
 import { isWebGUIClient, matchWildcard, verifyPermissions, verifyVaultAccess } from "../lib/permission";
 import { parseUserToken } from "../lib/token";
@@ -16,9 +16,25 @@ import {
 
 type MW = MiddlewareHandler<{ Bindings: Env; Variables: AppVariables }>;
 
+function shouldSkipDbConfig(method: string, pathname: string): boolean {
+  if (method === "OPTIONS") return true;
+  if (method !== "GET" && method !== "HEAD") return false;
+  return (
+    pathname === "/" ||
+    pathname === "/webgui" ||
+    pathname === "/favicon.ico" ||
+    pathname === "/robots.txt" ||
+    pathname.startsWith("/assets/") ||
+    pathname.startsWith("/static/")
+  );
+}
+
 /** 加载运行时配置、语言、TraceID 与 CORS 头 */
 export const baseMiddleware: MW = async (c, next) => {
-  const config = await loadRuntimeConfig(c.env);
+  const reqPath = new URL(c.req.url).pathname;
+  const config = shouldSkipDbConfig(c.req.method, reqPath)
+    ? buildConfigFromEnv(c.env)
+    : await loadRuntimeConfig(c.env);
   c.set("config", config);
 
   const rawLang =
@@ -36,23 +52,36 @@ export const baseMiddleware: MW = async (c, next) => {
   c.header("X-Trace-ID", traceId);
   c.header("X-App-Name", "fast-note-sync-service");
   c.header("X-App-Version", SERVER_VERSION);
+  // 基础安全响应头
+  c.header("X-Content-Type-Options", "nosniff");
+  c.header("X-Frame-Options", "SAMEORIGIN");
+  c.header("Referrer-Policy", "no-referrer");
 
-  // CORS 处理
+  // CORS 处理：通配符模式不反射 Origin 且不开启 Credentials；白名单模式严格匹配并输出 Vary: Origin
   const origin = c.req.header("Origin");
   if (origin) {
     const allowed = config.server.corsAllowedOrigins;
-    const allowOrigin =
-      allowed.length === 0 || allowed.includes("*") || allowed.includes(origin)
-        ? origin
-        : allowed[0];
-    c.header("Access-Control-Allow-Origin", allowOrigin);
-    c.header("Access-Control-Allow-Credentials", "true");
-    c.header(
-      "Access-Control-Allow-Headers",
-      "Authorization, Content-Type, Token, token, Share-Token, lang, x-client, x-client-name, x-client-version, X-Default-Vault-Name, X-Client, X-Client-Name, X-Client-Version, Mcp-Session-Id"
-    );
-    c.header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD");
-    c.header("Access-Control-Expose-Headers", "X-Trace-ID, Mcp-Session-Id, ETag");
+    if (allowed.length === 0 || allowed.includes("*")) {
+      c.header("Access-Control-Allow-Origin", "*");
+      c.header(
+        "Access-Control-Allow-Headers",
+        "Authorization, Content-Type, Token, token, Share-Token, lang, x-client, x-client-name, x-client-version, X-Default-Vault-Name, X-Client, X-Client-Name, X-Client-Version, Mcp-Session-Id"
+      );
+      c.header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD");
+      c.header("Access-Control-Expose-Headers", "X-Trace-ID, Mcp-Session-Id, ETag");
+    } else {
+      c.header("Vary", "Origin");
+      if (allowed.includes(origin)) {
+        c.header("Access-Control-Allow-Origin", origin);
+        c.header("Access-Control-Allow-Credentials", "true");
+        c.header(
+          "Access-Control-Allow-Headers",
+          "Authorization, Content-Type, Token, token, Share-Token, lang, x-client, x-client-name, x-client-version, X-Default-Vault-Name, X-Client, X-Client-Name, X-Client-Version, Mcp-Session-Id"
+        );
+        c.header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD");
+        c.header("Access-Control-Expose-Headers", "X-Trace-ID, Mcp-Session-Id, ETag");
+      }
+    }
   }
 
   if (c.req.method === "OPTIONS") {
@@ -60,13 +89,35 @@ export const baseMiddleware: MW = async (c, next) => {
   }
 
   await next();
+
+  // 对路由直接返回原生 new Response(...) 的响应补齐基础安全头（忽略只读资产响应头异常）
+  try {
+    if (!c.res.headers.has("X-Content-Type-Options")) {
+      c.res.headers.set("X-Content-Type-Options", "nosniff");
+    }
+    if (!c.res.headers.has("X-Frame-Options")) {
+      c.res.headers.set("X-Frame-Options", "SAMEORIGIN");
+    }
+    if (!c.res.headers.has("Referrer-Policy")) {
+      c.res.headers.set("Referrer-Policy", "no-referrer");
+    }
+  } catch {
+    // 只读 Response（如 ASSETS 静态响应）跳过原地修改
+  }
 };
 
 export function extractUserAuthToken(c: AppContext): string {
   const auth = c.req.header("Authorization") || "";
   if (auth.startsWith("Bearer ")) return auth.slice(7).trim();
   if (auth && !auth.includes(" ")) return auth.trim();
-  return c.req.header("Token") || c.req.header("token") || c.req.query("token") || "";
+  const headerToken = c.req.header("Token") || c.req.header("token") || "";
+  if (headerToken) return headerToken;
+  // 仅对直链文件下载端点放行 Query ?token=，避免凭证出现在普通 API URL 日志中
+  const reqPath = new URL(c.req.url).pathname;
+  if ((c.req.method === "GET" || c.req.method === "HEAD") && reqPath === "/api/file") {
+    return c.req.query("token") || "";
+  }
+  return "";
 }
 
 /** 用户 Token 认证 + 3D-RBAC + Vault 访问控制中间件（完全对齐 internal/middleware/user_auth_token.go） */

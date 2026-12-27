@@ -9,11 +9,12 @@ import {
   type Env,
 } from "../types/env";
 import { AppCode, Codes, isAppCode, type ResPayload } from "../lib/code";
-import { matchWildcard, verifyPermissions } from "../lib/permission";
+import { matchWildcard, verifyPermissions, verifyVaultAccess } from "../lib/permission";
+import { toSafeAppCode } from "../lib/security";
 import { decodeActionPayload } from "../lib/proto/decode";
 import { decodeWsEnvelope, encodeWsResponseToProtobuf } from "../lib/proto/envelope";
 import { parseUserToken } from "../lib/token";
-import { formatTimex, nowTimex } from "../lib/time";
+import { formatTimex, nowTimex, parseDurationMs } from "../lib/time";
 import { PROTOBUF_PREFIX, VAULT_FILE_MSG_TYPE, WSReceiveAction, WSSendAction } from "../lib/ws-actions";
 import { TokenService } from "../services/token-service";
 import { UserService } from "../services/user-service";
@@ -27,7 +28,7 @@ import {
   type PendingGitSyncJob,
 } from "../services/maintenance-service";
 import { runWsInterceptors } from "./interceptor";
-import { evictExpiredCaches } from "./pipeline";
+import { clearSyncCachesForClient, evictExpiredCaches } from "./pipeline";
 import {
   handleNoteCheck,
   handleNoteDelete,
@@ -75,7 +76,61 @@ const textDecoder = new TextDecoder();
 const STORAGE_KEY_LAST_MAINTENANCE = "scheduler:lastMaintenanceMs";
 const STORAGE_KEY_LAST_ALARM_RUN = "scheduler:lastAlarmRunAt";
 const STORAGE_KEY_PENDING_GIT_SYNCS = "scheduler:pendingGitSyncs";
+const STORAGE_PREFIX_UPLOAD_SESSION = "upload:";
 const GIT_NO_CONFIG_CACHE_TTL_MS = 60 * 1000;
+const DIFF_MERGE_TTL_MS = 10 * 60 * 1000;
+const CACHE_EVICT_INTERVAL_MS = 30 * 1000;
+const DEFAULT_UPLOAD_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+
+interface PersistedUploadSession {
+  id: string;
+  uid: number;
+  vault: string;
+  path: string;
+  pathHash: string;
+  contentHash: string;
+  size: number;
+  ctime: number;
+  mtime: number;
+  chunkSize: number;
+  totalChunks: number;
+  uploadedChunks: number[];
+  uploadedBytes: number;
+  createdAt: number;
+  isCompleted: boolean;
+  context: string;
+  r2TempPrefix: string;
+}
+
+function serializeUploadSession(s: UploadChunkSession): PersistedUploadSession {
+  return {
+    id: s.id,
+    uid: s.uid,
+    vault: s.vault,
+    path: s.path,
+    pathHash: s.pathHash,
+    contentHash: s.contentHash,
+    size: s.size,
+    ctime: s.ctime,
+    mtime: s.mtime,
+    chunkSize: s.chunkSize,
+    totalChunks: s.totalChunks,
+    uploadedChunks: Array.from(s.uploadedChunks),
+    uploadedBytes: s.uploadedBytes,
+    createdAt: s.createdAt,
+    isCompleted: s.isCompleted,
+    context: s.context,
+    r2TempPrefix: s.r2TempPrefix,
+  };
+}
+
+function deserializeUploadSession(raw: PersistedUploadSession): UploadChunkSession {
+  return {
+    ...raw,
+    uploadedChunks: new Set<number>(Array.isArray(raw.uploadedChunks) ? raw.uploadedChunks : []),
+    isFinalizing: false,
+  };
+}
 
 const NOTE_MUTATION_ACTIONS = new Set<string>([
   WSSendAction.NoteSyncModify,
@@ -89,6 +144,15 @@ const SETTING_MUTATION_ACTIONS = new Set<string>([
   WSSendAction.SettingSyncClear,
 ]);
 
+function resolveBroadcastReadFunction(action: string): string {
+  if (action.startsWith("Note") || action.startsWith("Folder") || action === WSSendAction.ShareSyncRefresh) {
+    return "note_r";
+  }
+  if (action.startsWith("File")) return "file_r";
+  if (action.startsWith("Setting")) return "config_r";
+  return "";
+}
+
 /**
  * Cloudflare Durable Object 实时同步中心
  * 支持 WebSocket Hibernation API、多设备实时广播、JSON/Protobuf 双协议、R2 分片传输与 alarm 定时调度
@@ -101,6 +165,8 @@ export class SyncHubDO extends DurableObject<Env> {
   private readonly gitNoConfigCache = new Map<string, number>();
   private alarmBootstrapped = false;
   private alarmRunning = false;
+  private uploadSessionsHydrated = false;
+  private lastCacheEvictMs = 0;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -129,7 +195,7 @@ export class SyncHubDO extends DurableObject<Env> {
         tokenId: 0,
         scope: "",
         vaults: "",
-        clientName: decodeURIComponent(url.searchParams.get("clientName") || ""),
+        clientName: url.searchParams.get("clientName") || "",
         clientType: url.searchParams.get("client") || request.headers.get("x-client") || "",
         clientVersion: url.searchParams.get("clientVersion") || "",
         clientPlatform: {},
@@ -140,10 +206,12 @@ export class SyncHubDO extends DurableObject<Env> {
         useProtobuf: false,
         lang: langRaw.toLowerCase().replace(/-/g, "_"),
         remoteAddr:
-          request.headers.get("CF-Connecting-IP") ||
-          request.headers.get("X-Real-IP") ||
-          request.headers.get("X-Forwarded-For")?.split(",")[0]?.trim() ||
-          "",
+          request.headers.get("CF-Connecting-IP")?.trim() ||
+          (this.env.RUN_MODE === "debug"
+            ? request.headers.get("X-Real-IP")?.trim() ||
+              request.headers.get("X-Forwarded-For")?.split(",")[0]?.trim() ||
+              ""
+            : ""),
         userAgent: request.headers.get("User-Agent") || "",
         startTime: nowTimex(),
         isAuth: false,
@@ -176,8 +244,18 @@ export class SyncHubDO extends DurableObject<Env> {
     }
 
     if (url.pathname.startsWith("/internal/clients/") && request.method === "DELETE") {
-      const traceId = decodeURIComponent(url.pathname.slice("/internal/clients/".length));
-      const kicked = this.kickClient(traceId);
+      let traceId = "";
+      try {
+        traceId = decodeURIComponent(url.pathname.slice("/internal/clients/".length));
+      } catch {
+        return Response.json({ kicked: false });
+      }
+      const uidParam = url.searchParams.get("uid");
+      const expectedUid = uidParam !== null ? Number.parseInt(uidParam, 10) : undefined;
+      const kicked = this.kickClient(
+        traceId,
+        expectedUid !== undefined && Number.isFinite(expectedUid) ? expectedUid : undefined
+      );
       return Response.json({ kicked });
     }
 
@@ -187,9 +265,20 @@ export class SyncHubDO extends DurableObject<Env> {
       return Response.json({ ok: true });
     }
 
+    if (url.pathname === "/internal/user/kick" && request.method === "POST") {
+      const body = (await request.json()) as { uid: number; exceptTokenId?: number };
+      this.kickUser(body.uid, body.exceptTokenId);
+      return Response.json({ ok: true });
+    }
+
     if (url.pathname === "/internal/token/scope" && request.method === "POST") {
-      const body = (await request.json()) as { uid: number; tokenId: number; scope: string };
-      this.updateTokenScope(body.uid, body.tokenId, body.scope);
+      const body = (await request.json()) as {
+        uid: number;
+        tokenId: number;
+        scope: string;
+        vaults?: string;
+      };
+      this.updateTokenScope(body.uid, body.tokenId, body.scope, body.vaults);
       return Response.json({ ok: true });
     }
 
@@ -253,7 +342,8 @@ export class SyncHubDO extends DurableObject<Env> {
         }
       }
 
-      // 2. 执行到期计划备份，并在达到 24 小时周期时顺带执行留存清理
+      // 2. 执行到期计划备份，并在达到 24 小时周期时顺带执行留存清理与超时上传会话清理
+      await this.sweepExpiredUploadSessions(nowMs);
       const lastMaintenanceMs =
         (await this.ctx.storage?.get<number>(STORAGE_KEY_LAST_MAINTENANCE)) ?? 0;
       const shouldRunCleanup =
@@ -283,6 +373,129 @@ export class SyncHubDO extends DurableObject<Env> {
     const safe = task.catch(() => {});
     if (typeof this.ctx.waitUntil === "function") {
       this.ctx.waitUntil(safe);
+    }
+  }
+
+  private uploadSessionStorageKey(uid: number, sessionId: string): string {
+    return `${STORAGE_PREFIX_UPLOAD_SESSION}${uid}:${sessionId}`;
+  }
+
+  /** Hibernation 冷唤醒后从 ctx.storage 恢复未完成的上传会话，防止内存回收丢状态并泄漏 R2 临时片 */
+  private async hydrateUploadSessionsIfNeeded(): Promise<void> {
+    if (this.uploadSessionsHydrated) return;
+    this.uploadSessionsHydrated = true;
+    const storage = this.ctx.storage;
+    if (!storage || typeof storage.list !== "function") return;
+    try {
+      const entries = await storage.list<PersistedUploadSession>({
+        prefix: STORAGE_PREFIX_UPLOAD_SESSION,
+      });
+      for (const raw of entries.values()) {
+        if (!raw || !raw.id || !raw.uid || raw.isCompleted) continue;
+        let map = this.uploadSessionsByUid.get(raw.uid);
+        if (!map) {
+          map = new Map<string, UploadChunkSession>();
+          this.uploadSessionsByUid.set(raw.uid, map);
+        }
+        if (!map.has(raw.id)) {
+          map.set(raw.id, deserializeUploadSession(raw));
+        }
+      }
+    } catch {
+      // storage.list 不可用时回退纯内存模式
+    }
+  }
+
+  private persistUploadSession(session: UploadChunkSession): void {
+    const storage = this.ctx.storage;
+    if (!storage || typeof storage.put !== "function") return;
+    this.runBackground(
+      storage.put(
+        this.uploadSessionStorageKey(session.uid, session.id),
+        serializeUploadSession(session)
+      )
+    );
+  }
+
+  private deletePersistedUploadSession(uid: number, sessionId: string): void {
+    const storage = this.ctx.storage;
+    if (!storage || typeof storage.delete !== "function") return;
+    this.runBackground(storage.delete(this.uploadSessionStorageKey(uid, sessionId)));
+  }
+
+  /** 节流全量清理所有易失内存缓存（30s 间隔），防止 diffMerge / uploadSession / gitNoConfig 长期堆积 */
+  private evictAllCachesThrottled(config: AppConfig, nowMs: number = Date.now()): void {
+    if (nowMs - this.lastCacheEvictMs < CACHE_EVICT_INTERVAL_MS) return;
+    this.lastCacheEvictMs = nowMs;
+
+    evictExpiredCaches(this.batchCache, this.downloadCache);
+
+    for (const [traceId, map] of Array.from(this.diffMergeByTrace.entries())) {
+      for (const [p, ts] of Array.from(map.entries())) {
+        if (nowMs - ts > DIFF_MERGE_TTL_MS) map.delete(p);
+      }
+      if (map.size === 0) this.diffMergeByTrace.delete(traceId);
+    }
+
+    for (const [k, until] of Array.from(this.gitNoConfigCache.entries())) {
+      if (nowMs >= until) this.gitNoConfigCache.delete(k);
+    }
+
+    const uploadTtlMs = parseDurationMs(
+      config.app.uploadSessionTimeout,
+      DEFAULT_UPLOAD_SESSION_TTL_MS
+    );
+    const expiredSessions: UploadChunkSession[] = [];
+    for (const [uid, map] of Array.from(this.uploadSessionsByUid.entries())) {
+      for (const [sid, s] of Array.from(map.entries())) {
+        if (s.isCompleted || nowMs - s.createdAt > uploadTtlMs) {
+          map.delete(sid);
+          expiredSessions.push(s);
+        }
+      }
+      if (map.size === 0) this.uploadSessionsByUid.delete(uid);
+    }
+
+    if (expiredSessions.length > 0) {
+      this.runBackground(this.cleanupExpiredUploadSessionArtifacts(expiredSessions));
+    }
+  }
+
+  private async cleanupExpiredUploadSessionArtifacts(
+    sessions: UploadChunkSession[]
+  ): Promise<void> {
+    const r2Keys: string[] = [];
+    for (const s of sessions) {
+      this.deletePersistedUploadSession(s.uid, s.id);
+      for (const idx of s.uploadedChunks) {
+        r2Keys.push(`${s.r2TempPrefix}/${idx}`);
+      }
+    }
+    for (let i = 0; i < r2Keys.length; i += 500) {
+      await this.env.BUCKET.delete(r2Keys.slice(i, i + 500)).catch(() => {});
+    }
+  }
+
+  /** alarm() 中统一清扫已过期的持久化上传会话及其 R2 临时分片 */
+  private async sweepExpiredUploadSessions(nowMs: number): Promise<void> {
+    await this.hydrateUploadSessionsIfNeeded();
+    const config = await loadRuntimeConfig(this.env);
+    const uploadTtlMs = parseDurationMs(
+      config.app.uploadSessionTimeout,
+      DEFAULT_UPLOAD_SESSION_TTL_MS
+    );
+    const expired: UploadChunkSession[] = [];
+    for (const [uid, map] of Array.from(this.uploadSessionsByUid.entries())) {
+      for (const [sid, s] of Array.from(map.entries())) {
+        if (s.isCompleted || nowMs - s.createdAt > uploadTtlMs) {
+          map.delete(sid);
+          expired.push(s);
+        }
+      }
+      if (map.size === 0) this.uploadSessionsByUid.delete(uid);
+    }
+    if (expired.length > 0) {
+      await this.cleanupExpiredUploadSessionArtifacts(expired);
     }
   }
 
@@ -478,11 +691,11 @@ export class SyncHubDO extends DurableObject<Env> {
   }
 
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
-    evictExpiredCaches(this.batchCache, this.downloadCache);
     const meta = this.readMeta(ws);
     if (!meta) return;
 
     const config = await loadRuntimeConfig(this.env);
+    this.evictAllCachesThrottled(config);
     const clientCtx = this.createClientContext(ws, meta, config);
 
     try {
@@ -494,6 +707,7 @@ export class SyncHubDO extends DurableObject<Env> {
         const body = bytes.subarray(2);
 
         if (prefix === VAULT_FILE_MSG_TYPE) {
+          await this.hydrateUploadSessionsIfNeeded();
           await handleFileUploadChunkBinary(clientCtx, body);
           return;
         }
@@ -538,24 +752,22 @@ export class SyncHubDO extends DurableObject<Env> {
 
       await this.routeMessage(clientCtx, action, payload);
     } catch (err) {
-      clientCtx.toResponse(
-        isAppCode(err) ? err : Codes.ErrorServerInternal.withDetails(String(err))
-      );
+      clientCtx.toResponse(toSafeAppCode(config, Codes.ErrorServerInternal, err));
     }
+  }
+
+  private cleanupSocketState(meta: WsConnMeta | null): void {
+    if (!meta) return;
+    this.diffMergeByTrace.delete(meta.traceId);
+    clearSyncCachesForClient(this.batchCache, this.downloadCache, meta.uid, meta.traceId);
   }
 
   async webSocketClose(ws: WebSocket): Promise<void> {
-    const meta = this.readMeta(ws);
-    if (meta) {
-      this.diffMergeByTrace.delete(meta.traceId);
-    }
+    this.cleanupSocketState(this.readMeta(ws));
   }
 
   async webSocketError(ws: WebSocket): Promise<void> {
-    const meta = this.readMeta(ws);
-    if (meta) {
-      this.diffMergeByTrace.delete(meta.traceId);
-    }
+    this.cleanupSocketState(this.readMeta(ws));
   }
 
   private readMeta(ws: WebSocket): WsConnMeta | null {
@@ -581,10 +793,20 @@ export class SyncHubDO extends DurableObject<Env> {
   }
 
   private broadcastRawToUser(uid: number, res: ResPayload, action: string, excludeWs?: WebSocket): void {
+    const requiredFn = resolveBroadcastReadFunction(action);
+    const targetVault = typeof res.vault === "string" ? res.vault : "";
+
     for (const sock of this.ctx.getWebSockets()) {
       if (excludeWs && sock === excludeWs) continue;
       const m = this.readMeta(sock);
       if (!m || !m.isAuth || m.uid !== uid) continue;
+      if (requiredFn && !verifyPermissions(m.scope, "ws", m.clientType, requiredFn)) {
+        continue;
+      }
+      if (m.vaults) {
+        if (action === WSSendAction.ShareSyncRefresh) continue;
+        if (targetVault && !verifyVaultAccess(m.vaults, targetVault)) continue;
+      }
       this.sendResToSocket(sock, m, res, action);
     }
   }
@@ -668,23 +890,31 @@ export class SyncHubDO extends DurableObject<Env> {
           this.uploadSessionsByUid.set(uid, map);
         }
         map.set(session.id, session);
+        this.persistUploadSession(session);
       },
       removeUploadSession: (uid: number, sessionId: string) => {
         const map = this.uploadSessionsByUid.get(uid);
-        if (!map) return;
-        map.delete(sessionId);
-        if (map.size === 0) this.uploadSessionsByUid.delete(uid);
+        if (map) {
+          map.delete(sessionId);
+          if (map.size === 0) this.uploadSessionsByUid.delete(uid);
+        }
+        this.deletePersistedUploadSession(uid, sessionId);
       },
       cleanUploadSessionsByPathHash: async (uid: number, pathHash: string) => {
         const map = this.uploadSessionsByUid.get(uid);
         if (!map) return;
+        const keysToDelete: string[] = [];
         for (const [sid, s] of Array.from(map.entries())) {
           if (s.pathHash === pathHash) {
             map.delete(sid);
+            this.deletePersistedUploadSession(uid, sid);
             for (const idx of s.uploadedChunks) {
-              await this.env.BUCKET.delete(`${s.r2TempPrefix}/${idx}`).catch(() => {});
+              keysToDelete.push(`${s.r2TempPrefix}/${idx}`);
             }
           }
+        }
+        for (let i = 0; i < keysToDelete.length; i += 500) {
+          await this.env.BUCKET.delete(keysToDelete.slice(i, i + 500)).catch(() => {});
         }
       },
       getBatchCache: () => this.batchCache,
@@ -824,9 +1054,20 @@ export class SyncHubDO extends DurableObject<Env> {
   }
 
   private handleClientInfo(ctx: WsClientContext, payload: Record<string, unknown>): void {
+    if (!ctx.meta.isAuth || ctx.meta.uid <= 0) {
+      ctx.toResponse(Codes.ErrorNotUserAuthToken);
+      return;
+    }
+
     const useProtobuf = ctx.meta.protocol === "protobuf" && Boolean(payload.protobuf);
     ctx.meta.clientName = String(payload.name ?? ctx.meta.clientName);
-    ctx.meta.clientType = String(payload.type ?? ctx.meta.clientType);
+    // 已在握手/鉴权阶段绑定的 clientType 禁止被后续 ClientInfo 篡改，防止绕过 c: RBAC 限制
+    if (!ctx.meta.clientType && typeof payload.type === "string" && payload.type.trim()) {
+      const nextType = payload.type.trim();
+      if (verifyPermissions(ctx.meta.scope, "ws", nextType, "")) {
+        ctx.meta.clientType = nextType;
+      }
+    }
     ctx.meta.clientVersion = String(payload.version ?? ctx.meta.clientVersion);
     ctx.meta.offlineSyncStrategy = String(payload.offlineSyncStrategy ?? "");
     ctx.meta.clientPlatform = {
@@ -911,12 +1152,14 @@ export class SyncHubDO extends DurableObject<Env> {
         return;
 
       case WSReceiveAction.FileUploadCheck:
+        await this.hydrateUploadSessionsIfNeeded();
         await handleFileUploadCheck(ctx, payload);
         return;
       case WSReceiveAction.FileDelete:
         await handleFileDelete(ctx, payload);
         return;
       case WSReceiveAction.FileRename:
+        await this.hydrateUploadSessionsIfNeeded();
         await handleFileRename(ctx, payload);
         return;
       case WSReceiveAction.FileChunkDownload:
@@ -926,6 +1169,7 @@ export class SyncHubDO extends DurableObject<Env> {
         await handleFileRePush(ctx, payload);
         return;
       case WSReceiveAction.FileSync:
+        await this.hydrateUploadSessionsIfNeeded();
         await handleFileSync(ctx, payload);
         return;
       case WSReceiveAction.FileSyncPageAck:
@@ -993,13 +1237,16 @@ export class SyncHubDO extends DurableObject<Env> {
     return out;
   }
 
-  private kickClient(traceId: string): boolean {
+  private kickClient(traceId: string, expectedUid?: number): boolean {
     for (const sock of this.ctx.getWebSockets()) {
       const m = this.readMeta(sock);
-      if (m && m.traceId === traceId) {
-        sock.close(1000, "kicked by admin");
-        return true;
+      if (!m || m.traceId !== traceId) continue;
+      if (expectedUid !== undefined && m.uid !== expectedUid) {
+        return false;
       }
+      this.cleanupSocketState(m);
+      sock.close(1000, "kicked by admin");
+      return true;
     }
     return false;
   }
@@ -1008,16 +1255,32 @@ export class SyncHubDO extends DurableObject<Env> {
     for (const sock of this.ctx.getWebSockets()) {
       const m = this.readMeta(sock);
       if (m && m.uid === uid && m.tokenId === tokenId) {
+        this.cleanupSocketState(m);
         sock.close(1000, "TokenRotatedOrRevoked");
       }
     }
   }
 
-  private updateTokenScope(uid: number, tokenId: number, scope: string): void {
+  private kickUser(uid: number, exceptTokenId?: number): void {
+    for (const sock of this.ctx.getWebSockets()) {
+      const m = this.readMeta(sock);
+      if (!m || m.uid !== uid) continue;
+      if (exceptTokenId !== undefined && exceptTokenId > 0 && m.tokenId === exceptTokenId) {
+        continue;
+      }
+      this.cleanupSocketState(m);
+      sock.close(1000, "UserSessionRevoked");
+    }
+  }
+
+  private updateTokenScope(uid: number, tokenId: number, scope: string, vaults?: string): void {
     for (const sock of this.ctx.getWebSockets()) {
       const m = this.readMeta(sock);
       if (m && m.uid === uid && m.tokenId === tokenId) {
         m.scope = scope;
+        if (vaults !== undefined) {
+          m.vaults = vaults;
+        }
         sock.serializeAttachment(m);
       }
     }
@@ -1072,6 +1335,24 @@ export async function notifyGitConfigChangedViaDO(
     return resp.ok;
   } catch {
     return false;
+  }
+}
+
+/** 强制断开指定用户的在线 WS 会话（改密、管理员封禁/重置密码时调用） */
+export async function kickUserViaDO(
+  env: Env,
+  uid: number,
+  exceptTokenId?: number
+): Promise<void> {
+  try {
+    const stub = getSyncHubStub(env);
+    await stub.fetch("https://sync-hub/internal/user/kick", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ uid, exceptTokenId }),
+    });
+  } catch {
+    // 踢线失败不阻断主流程
   }
 }
 

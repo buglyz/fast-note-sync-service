@@ -50,6 +50,7 @@ export interface UploadChunkSession {
   uploadedBytes: number;
   createdAt: number;
   isCompleted: boolean;
+  isFinalizing?: boolean;
   context: string;
   r2TempPrefix: string;
 }
@@ -75,6 +76,7 @@ export interface SyncDownloadEntry {
   window: number;
   updatedAt: number;
   fillContent?: (noteId: number) => Promise<string>;
+  fillContents?: (noteIds: number[]) => Promise<Map<number, string>>;
 }
 
 /** 传给各个 WS Handler 的统一连接操作句柄 */

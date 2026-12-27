@@ -1,6 +1,8 @@
 import { Codes, isAppCode } from "../../lib/code";
-import { verifyPermissions } from "../../lib/permission";
+import { encodeHash32 } from "../../lib/hash";
+import { verifyPermissions, verifyVaultAccess } from "../../lib/permission";
 import { guessContentType, validateSafeRelPath } from "../../lib/path";
+import { toSafeAppCode } from "../../lib/security";
 import { ceilDiv, nowMilli, parseSizeBytes } from "../../lib/time";
 import { clampPipelineWindow } from "../../types/env";
 import { decodeFileChunkPayload, encodeFileChunkFrame, WSSendAction } from "../../lib/ws-actions";
@@ -8,6 +10,8 @@ import { FileService } from "../../services/file-service";
 import { VaultService } from "../../services/vault-service";
 import { collectSyncBatch, handleSyncPageAck, storeSyncDownloadQueue } from "../pipeline";
 import type { UploadChunkSession, WSQueuedMessage, WsClientContext } from "../types";
+
+const MAX_WS_UPLOAD_FILE_BYTES = 100 * 1024 * 1024; // 100MB 单文件上限
 
 interface FileCheckItem {
   path: string;
@@ -88,25 +92,33 @@ export async function handleFileUploadCheck(
 ): Promise<void> {
   const vault = String(payload.vault ?? "");
   const path = String(payload.path ?? "");
-  const pathHash = String(payload.pathHash ?? "");
   const contentHash = String(payload.contentHash ?? "");
   const size = Number(payload.size ?? 0);
   const ctime = Number(payload.ctime ?? 0);
   const mtime = Number(payload.mtime ?? 0);
   const context = String(payload.context ?? "");
 
-  if (!vault || !path || !pathHash || !contentHash || !mtime || !ctime) {
+  if (!vault || !path || !contentHash || !mtime || !ctime) {
     ctx.toResponse(Codes.ErrorInvalidParams.withDetails("vault, path, pathHash, contentHash, ctime, mtime are required"));
+    return;
+  }
+  if (!Number.isInteger(size) || size < 0 || size > MAX_WS_UPLOAD_FILE_BYTES) {
+    ctx.toResponse(Codes.ErrorInvalidParams.withDetails("Invalid file size"));
     return;
   }
   if (!validateSafeRelPath(path)) {
     ctx.toResponse(Codes.ErrorInvalidPath);
     return;
   }
+  const pathHash = encodeHash32(path);
 
   try {
     const uid = ctx.meta.uid;
-    await new VaultService(ctx.env).getOrCreate(uid, vault);
+    const vaultRow = await new VaultService(ctx.env).getByName(uid, vault);
+    if (!vaultRow) {
+      ctx.toResponse(Codes.ErrorVaultNotFound);
+      return;
+    }
     const fileSvc = new FileService(ctx.env, ctx.config, ctx.clientMeta());
     const { mode, file } = await fileSvc.uploadCheck(uid, {
       vault,
@@ -150,7 +162,9 @@ export async function handleFileUploadCheck(
           ctime: file.ctime,
           mtime: file.mtime,
           lastTime: file.lastTime,
-        }).withContext(context),
+        })
+          .withVault(vault)
+          .withContext(context),
         WSSendAction.FileSyncMtime
       );
       return;
@@ -158,7 +172,15 @@ export async function handleFileUploadCheck(
 
     ctx.toResponse(Codes.SuccessNoUpdate.withVault(vault).withContext(context));
   } catch (e) {
-    ctx.toResponse(isAppCode(e) ? e : Codes.ErrorFileUploadCheckFailed.withDetails(String(e)));
+    ctx.toResponse(toSafeAppCode(ctx.config, Codes.ErrorFileUploadCheckFailed, e));
+  }
+}
+
+async function deleteTempChunks(ctx: WsClientContext, session: UploadChunkSession): Promise<void> {
+  const keys = Array.from(session.uploadedChunks).map((idx) => `${session.r2TempPrefix}/${idx}`);
+  if (keys.length === 0) return;
+  for (let i = 0; i < keys.length; i += 500) {
+    await ctx.env.BUCKET.delete(keys.slice(i, i + 500)).catch(() => {});
   }
 }
 
@@ -183,44 +205,48 @@ async function assembleChunksToR2(
     chunkKeys.push(`${session.r2TempPrefix}/${i}`);
   }
 
-  // Workers 运行时使用 FixedLengthStream 零内存流式写入 R2；测试环境降级 Uint8Array 拼接
-  if (typeof FixedLengthStream !== "undefined") {
-    const fls = new FixedLengthStream(session.uploadedBytes);
-    const writer = fls.writable.getWriter();
-    const putPromise = ctx.env.BUCKET.put(finalR2Key, fls.readable, {
-      httpMetadata: { contentType },
-    });
+  try {
+    // Workers 运行时使用 FixedLengthStream 零内存流式写入 R2；测试环境降级 Uint8Array 拼接
+    if (typeof FixedLengthStream !== "undefined") {
+      const fls = new FixedLengthStream(session.uploadedBytes);
+      const writer = fls.writable.getWriter();
+      const putPromise = ctx.env.BUCKET.put(finalR2Key, fls.readable, {
+        httpMetadata: { contentType },
+      });
 
-    try {
+      try {
+        for (const k of chunkKeys) {
+          const obj = await ctx.env.BUCKET.get(k);
+          if (!obj) throw new Error(`Missing uploaded chunk: ${k}`);
+          const bytes = new Uint8Array(await obj.arrayBuffer());
+          await writer.write(bytes);
+        }
+        await writer.close();
+        await putPromise;
+      } catch (err) {
+        await writer.abort(err).catch(() => {});
+        throw err;
+      }
+    } else {
+      const assembled = new Uint8Array(session.uploadedBytes);
+      let offset = 0;
       for (const k of chunkKeys) {
         const obj = await ctx.env.BUCKET.get(k);
         if (!obj) throw new Error(`Missing uploaded chunk: ${k}`);
         const bytes = new Uint8Array(await obj.arrayBuffer());
-        await writer.write(bytes);
+        assembled.set(bytes, offset);
+        offset += bytes.byteLength;
       }
-      await writer.close();
-      await putPromise;
-    } catch (err) {
-      await writer.abort(err).catch(() => {});
-      throw err;
+      await ctx.env.BUCKET.put(finalR2Key, assembled, {
+        httpMetadata: { contentType },
+      });
     }
-  } else {
-    const assembled = new Uint8Array(session.uploadedBytes);
-    let offset = 0;
-    for (const k of chunkKeys) {
-      const obj = await ctx.env.BUCKET.get(k);
-      if (!obj) throw new Error(`Missing uploaded chunk: ${k}`);
-      const bytes = new Uint8Array(await obj.arrayBuffer());
-      assembled.set(bytes, offset);
-      offset += bytes.byteLength;
+  } finally {
+    // 无论成功或失败均批量清理临时分片，避免孤立分片泄漏 R2 费用
+    for (let i = 0; i < chunkKeys.length; i += 500) {
+      await ctx.env.BUCKET.delete(chunkKeys.slice(i, i + 500)).catch(() => {});
     }
-    await ctx.env.BUCKET.put(finalR2Key, assembled, {
-      httpMetadata: { contentType },
-    });
   }
-
-  // 清理临时分片
-  await Promise.all(chunkKeys.map((k) => ctx.env.BUCKET.delete(k).catch(() => {})));
 }
 
 /** 处理二进制 "00" 文件分片上传帧 */
@@ -248,8 +274,28 @@ export async function handleFileUploadChunkBinary(
     return;
   }
 
-  if (session.isCompleted || session.uploadedChunks.has(chunkIndex)) {
+  if (ctx.meta.vaults && !verifyVaultAccess(ctx.meta.vaults, session.vault)) {
+    ctx.toResponse(
+      Codes.ErrorAuthTokenScopeRestricted.withDetails(`Vault access restricted: ${session.vault}`)
+    );
+    return;
+  }
+
+  if (session.isCompleted || session.isFinalizing || session.uploadedChunks.has(chunkIndex)) {
     ctx.toResponse(Codes.Success);
+    return;
+  }
+
+  // 严格校验分片下标与大小边界，阻断越界分片与超额写放大
+  if (!Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= session.totalChunks) {
+    ctx.toResponse(Codes.ErrorInvalidParams.withDetails("Invalid chunk index"));
+    return;
+  }
+  if (
+    chunkData.byteLength > session.chunkSize ||
+    session.uploadedBytes + chunkData.byteLength > session.size
+  ) {
+    ctx.toResponse(Codes.ErrorInvalidParams.withDetails("Chunk exceeds declared upload size"));
     return;
   }
 
@@ -258,14 +304,44 @@ export async function handleFileUploadChunkBinary(
     await ctx.env.BUCKET.put(`${session.r2TempPrefix}/${chunkIndex}`, chunkData);
   }
 
+  // 再次检查幂等与收尾互斥（防并发帧穿插）
+  if (session.isCompleted || session.isFinalizing || session.uploadedChunks.has(chunkIndex)) {
+    return;
+  }
   session.uploadedChunks.add(chunkIndex);
   session.uploadedBytes += chunkData.byteLength;
 
-  if (session.uploadedBytes >= session.size || session.uploadedChunks.size >= session.totalChunks) {
+  if (session.uploadedChunks.size < session.totalChunks) {
+    // 持久化中间分片进度，确保 DO Hibernation 唤醒后不丢已上传分片
+    ctx.setUploadSession(uid, session);
+    return;
+  }
+
+  if (session.uploadedChunks.size === session.totalChunks) {
+    // 同步置位互斥锁，阻止并发尾片双重合并
+    session.isFinalizing = true;
+    let finalR2Key = "";
+
     try {
-      const vault = await new VaultService(ctx.env).getOrCreate(uid, session.vault);
+      if (session.uploadedBytes !== session.size) {
+        throw Codes.ErrorFileUploadFailed.withDetails("Uploaded bytes mismatch declared size");
+      }
+
       const fileSvc = new FileService(ctx.env, ctx.config, ctx.clientMeta());
-      const finalR2Key = fileSvc.buildR2Key(uid, vault.id, session.pathHash);
+      // 前置墓碑闸门检查，拒绝旧重报前绝不覆盖/写入最终 R2 对象
+      const isStale = await fileSvc.isStaleRevivePath(
+        uid,
+        session.vault,
+        session.pathHash,
+        session.mtime,
+        session.ctime
+      );
+      if (isStale) {
+        throw Codes.ErrorStaleReviveRejected;
+      }
+
+      const vault = await new VaultService(ctx.env).getOrCreate(uid, session.vault);
+      finalR2Key = fileSvc.buildR2Key(uid, vault.id, session.pathHash);
 
       await assembleChunksToR2(
         ctx,
@@ -313,6 +389,14 @@ export async function handleFileUploadChunkBinary(
         WSSendAction.FileSyncUpdate
       );
     } catch (e) {
+      if (!isSingleChunkFastPath) {
+        await deleteTempChunks(ctx, session);
+      }
+      if (finalR2Key) {
+        await ctx.env.BUCKET.delete(finalR2Key).catch(() => {});
+      }
+      ctx.removeUploadSession(uid, session.id);
+
       if (isAppCode(e, Codes.ErrorStaleReviveRejected)) {
         ctx.toResponse(
           Codes.Success.withData({ lastTime: 0, path: session.path, pathHash: session.pathHash })
@@ -333,12 +417,11 @@ export async function handleFileUploadChunkBinary(
             .withContext(session.context),
           WSSendAction.FileSyncDelete
         );
-        ctx.removeUploadSession(uid, session.id);
         return;
       }
 
       ctx.toResponse(
-        Codes.ErrorFileModifyOrCreateFailed.withDetails(String(e)).withData({
+        toSafeAppCode(ctx.config, Codes.ErrorFileModifyOrCreateFailed, e).withData({
           sessionID: sessionId,
           path: session.path,
         })
@@ -362,7 +445,11 @@ export async function handleFileDelete(
 
   try {
     const uid = ctx.meta.uid;
-    await new VaultService(ctx.env).getOrCreate(uid, vault);
+    const vaultRow = await new VaultService(ctx.env).getByName(uid, vault);
+    if (!vaultRow) {
+      ctx.toResponse(Codes.ErrorVaultNotFound);
+      return;
+    }
     const fileSvc = new FileService(ctx.env, ctx.config, ctx.clientMeta());
     const file = await fileSvc.delete(uid, { vault, path, pathHash });
 
@@ -390,7 +477,7 @@ export async function handleFileDelete(
       WSSendAction.FileSyncDelete
     );
   } catch (e) {
-    ctx.toResponse(isAppCode(e) ? e : Codes.ErrorFileDeleteFailed.withDetails(String(e)));
+    ctx.toResponse(toSafeAppCode(ctx.config, Codes.ErrorFileDeleteFailed, e));
   }
 }
 
@@ -413,7 +500,8 @@ export async function handleFileRename(
   const activeSession = ctx.getUploadSessionByPathHash(uid, oldPathHash);
   if (activeSession) {
     activeSession.path = path;
-    activeSession.pathHash = pathHash;
+    activeSession.pathHash = pathHash || encodeHash32(path);
+    ctx.setUploadSession(uid, activeSession);
   }
 
   try {
@@ -462,7 +550,7 @@ export async function handleFileRename(
       );
       return;
     }
-    ctx.toResponse(isAppCode(e) ? e : Codes.ErrorFileRenameFailed.withDetails(String(e)));
+    ctx.toResponse(toSafeAppCode(ctx.config, Codes.ErrorFileRenameFailed, e));
   }
 }
 
@@ -482,19 +570,24 @@ export async function handleFileChunkDownload(
 
   try {
     const uid = ctx.meta.uid;
-    await new VaultService(ctx.env).getOrCreate(uid, vault);
+    const vaultRow = await new VaultService(ctx.env).getByName(uid, vault);
+    if (!vaultRow) {
+      ctx.toResponse(Codes.ErrorVaultNotFound);
+      return;
+    }
     const fileSvc = new FileService(ctx.env, ctx.config, ctx.clientMeta());
     const file = await fileSvc.get(uid, { vault, path, pathHash });
 
-    const head = await ctx.env.BUCKET.head(file.savePath);
-    if (!head) {
+    // 单次 BUCKET.get 流式切片下发，将 N 次 R2 Range 子请求降至 1 次且内存恒定 O(chunkSize)
+    const obj = await ctx.env.BUCKET.get(file.savePath);
+    if (!obj) {
       ctx.toResponse(Codes.ErrorFileGetFailed.withDetails(`file not found in R2: ${file.path}`));
       return;
     }
 
     const sessionId = crypto.randomUUID();
     const chunkSize = getChunkSize(ctx);
-    const totalSize = head.size;
+    const totalSize = obj.size;
     const totalChunks = ceilDiv(totalSize, chunkSize);
 
     ctx.toResponse(
@@ -513,25 +606,41 @@ export async function handleFileChunkDownload(
       WSSendAction.FileSyncChunkDownload
     );
 
-    // 逐片从 R2 按 Range 读取并下发二进制帧，内存恒定 O(chunkSize)
-    for (let idx = 0; idx < totalChunks; idx++) {
-      const offset = idx * chunkSize;
-      const length = Math.min(chunkSize, Math.max(0, totalSize - offset));
-      let chunkBytes: Uint8Array;
-      if (length === 0) {
-        chunkBytes = new Uint8Array(0);
-      } else {
-        const obj = await ctx.env.BUCKET.get(file.savePath, { range: { offset, length } });
-        if (!obj) {
-          ctx.toResponse(Codes.ErrorFileGetFailed.withDetails("failed to read file chunk from R2"));
-          return;
+    if (totalSize === 0) {
+      ctx.sendBinaryFrame(encodeFileChunkFrame(sessionId, 0, new Uint8Array(0)));
+      return;
+    }
+
+    const reader = obj.body.getReader();
+    const pendingBuf = new Uint8Array(chunkSize);
+    let filled = 0;
+    let chunkIdx = 0;
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const piece = value instanceof Uint8Array ? value : new Uint8Array(value);
+        let offset = 0;
+        while (offset < piece.byteLength) {
+          const take = Math.min(chunkSize - filled, piece.byteLength - offset);
+          pendingBuf.set(piece.subarray(offset, offset + take), filled);
+          filled += take;
+          offset += take;
+          if (filled === chunkSize) {
+            ctx.sendBinaryFrame(encodeFileChunkFrame(sessionId, chunkIdx++, pendingBuf.slice(0, filled)));
+            filled = 0;
+          }
         }
-        chunkBytes = new Uint8Array(await obj.arrayBuffer());
       }
-      ctx.sendBinaryFrame(encodeFileChunkFrame(sessionId, idx, chunkBytes));
+      if (filled > 0) {
+        ctx.sendBinaryFrame(encodeFileChunkFrame(sessionId, chunkIdx++, pendingBuf.slice(0, filled)));
+      }
+    } finally {
+      reader.releaseLock();
     }
   } catch (e) {
-    ctx.toResponse(isAppCode(e) ? e : Codes.ErrorFileGetFailed.withDetails(String(e)));
+    ctx.toResponse(toSafeAppCode(ctx.config, Codes.ErrorFileGetFailed, e));
   }
 }
 
@@ -545,7 +654,14 @@ export async function handleFileRePush(
   if (!vault) return;
 
   const uid = ctx.meta.uid;
-  await new VaultService(ctx.env).getOrCreate(uid, vault);
+  const vaultRow = await new VaultService(ctx.env).getByName(uid, vault);
+  if (!vaultRow) {
+    ctx.toResponse(
+      Codes.Success.withData({ path, pathHash, ctime: 0, mtime: 0, size: 0, lastTime: 0 }).withVault(vault),
+      WSSendAction.FileSyncDelete
+    );
+    return;
+  }
   const fileSvc = new FileService(ctx.env, ctx.config, ctx.clientMeta());
 
   try {
@@ -600,10 +716,31 @@ export async function handleFileSync(
   if (!collected) return;
 
   const uid = ctx.meta.uid;
-  await new VaultService(ctx.env).getOrCreate(uid, vault);
+  const hasWrite = verifyPermissions(ctx.meta.scope, "ws", ctx.meta.clientType, "file_w");
+  const vaultSvc = new VaultService(ctx.env);
+  const syncStartTime = nowMilli();
+  if (hasWrite) {
+    await vaultSvc.getOrCreate(uid, vault);
+  } else {
+    const existingVault = await vaultSvc.getByName(uid, vault);
+    if (!existingVault) {
+      ctx.toResponse(
+        Codes.Success.withData({
+          lastTime: syncStartTime,
+          needUploadCount: 0,
+          needModifyCount: 0,
+          needSyncMtimeCount: 0,
+          needDeleteCount: 0,
+        })
+          .withVault(vault)
+          .withContext(context),
+        WSSendAction.FileSyncEnd
+      );
+      return;
+    }
+  }
   const fileSvc = new FileService(ctx.env, ctx.config, ctx.clientMeta());
 
-  const syncStartTime = nowMilli();
   const list = await fileSvc.listByLastTime(uid, vault, lastTime);
 
   const cFiles = new Map<string, FileCheckItem>();
@@ -619,13 +756,12 @@ export async function handleFileSync(
   let needSyncMtimeCount = 0;
   let needDeleteCount = 0;
   const cDelKeys = new Set<string>();
-  const hasWrite = verifyPermissions(ctx.meta.scope, "ws", ctx.meta.clientType, "file_w");
 
-  for (const del of collected.delItems) {
-    cDelKeys.add(del.pathHash);
-    try {
-      await fileSvc.get(uid, { vault, pathHash: del.pathHash });
-      if (hasWrite) {
+  if (hasWrite) {
+    for (const del of collected.delItems) {
+      cDelKeys.add(del.pathHash);
+      try {
+        await fileSvc.get(uid, { vault, pathHash: del.pathHash });
         const deleted = await fileSvc.delete(uid, { vault, path: del.path, pathHash: del.pathHash });
         ctx.broadcastResponse(
           Codes.Success.withData({
@@ -639,20 +775,20 @@ export async function handleFileSync(
           true,
           WSSendAction.FileSyncDelete
         );
+      } catch {
+        ctx.broadcastResponse(
+          Codes.Success.withData({
+            path: del.path,
+            pathHash: del.pathHash,
+            ctime: 0,
+            mtime: 0,
+            size: 0,
+            lastTime: 0,
+          }).withVault(vault),
+          true,
+          WSSendAction.FileSyncDelete
+        );
       }
-    } catch {
-      ctx.broadcastResponse(
-        Codes.Success.withData({
-          path: del.path,
-          pathHash: del.pathHash,
-          ctime: 0,
-          mtime: 0,
-          size: 0,
-          lastTime: 0,
-        }).withVault(vault),
-        true,
-        WSSendAction.FileSyncDelete
-      );
     }
   }
 

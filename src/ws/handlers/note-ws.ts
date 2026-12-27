@@ -2,6 +2,7 @@ import { Codes, isAppCode } from "../../lib/code";
 import { mergeTexts, mergeTextsIgnoreConflictIgnoreDelete } from "../../lib/diff";
 import { encodeHash32 } from "../../lib/hash";
 import { verifyPermissions } from "../../lib/permission";
+import { toSafeAppCode } from "../../lib/security";
 import { nowMilli } from "../../lib/time";
 import { clampPipelineWindow } from "../../types/env";
 import { WSSendAction } from "../../lib/ws-actions";
@@ -91,12 +92,12 @@ export async function handleNoteModify(
           !isConflictResolved &&
           (serverHash !== baseHash || baseHashMissing || !baseHash)
         ) {
-          let baseContent = "";
+          let baseContent: string | null = null;
           if (!baseHashMissing && baseHash) {
             const hist = await historySvc.getByNoteIdAndHash(uid, nodeCheck.id, baseHash);
             if (hist) baseContent = hist.content;
           }
-          if (!baseContent) baseContent = nodeCheck.content;
+          if (baseContent === null) baseContent = nodeCheck.content;
 
           ctx.toResponse(
             Codes.ErrorSyncConflict.withData({
@@ -133,22 +134,6 @@ export async function handleNoteModify(
               baseContent = nodeCheck.content;
             }
 
-            if (strategy === "manualMerge") {
-              ctx.toResponse(
-                Codes.ErrorSyncConflict.withData({
-                  path,
-                  pathHash,
-                  serverContent: nodeCheck.content,
-                  baseContent,
-                  serverHash,
-                })
-                  .withVault(vault)
-                  .withContext(context),
-                WSSendAction.NoteSyncNeedPush
-              );
-              return;
-            }
-
             const pc1First = strategy === "ignoreTimeMerge" ? true : mtime <= nodeCheck.mtime;
             let mergeResult = { content: "", hasConflict: false, conflictInfo: "" };
 
@@ -163,14 +148,27 @@ export async function handleNoteModify(
                 nodeCheck.content,
                 pc1First
               );
-              // 创建冲突副本保存客户端原文
-              await noteSvc.createConflictFile(uid, {
+              // 创建冲突副本保存客户端原文并向所有在线设备广播该冲突副本
+              const { note: conflictNote } = await noteSvc.createConflictFile(uid, {
                 vault,
                 originalPath: path,
                 clientContent: content,
                 ctime,
                 mtime,
               });
+              ctx.broadcastResponse(
+                Codes.Success.withData({
+                  path: conflictNote.path,
+                  pathHash: conflictNote.pathHash,
+                  content: conflictNote.content,
+                  contentHash: conflictNote.contentHash,
+                  ctime: conflictNote.ctime,
+                  mtime: conflictNote.mtime,
+                  lastTime: conflictNote.lastTime,
+                }).withVault(vault),
+                false,
+                WSSendAction.NoteSyncModify
+              );
               ctx.toResponse(
                 Codes.ErrorSyncConflict.withData({ path, pathHash })
                   .withVault(vault)
@@ -288,7 +286,7 @@ export async function handleNoteModify(
       ctx.toResponse(Codes.SuccessNoUpdate.withVault(vault).withContext(context));
     }
   } catch (e) {
-    ctx.toResponse(isAppCode(e) ? e : Codes.ErrorNoteModifyOrCreateFailed.withDetails(String(e)));
+    ctx.toResponse(toSafeAppCode(ctx.config, Codes.ErrorNoteModifyOrCreateFailed, e));
   }
 }
 
@@ -309,7 +307,14 @@ export async function handleNoteCheck(
 
   try {
     const uid = ctx.meta.uid;
-    await new VaultService(ctx.env).getOrCreate(uid, vault);
+    const vaultRow = await new VaultService(ctx.env).getByName(uid, vault);
+    if (!vaultRow) {
+      ctx.toResponse(
+        Codes.Success.withData({ path, pathHash }).withVault(vault),
+        WSSendAction.NoteSyncNeedPush
+      );
+      return;
+    }
     const noteSvc = new NoteService(ctx.env, ctx.config, ctx.clientMeta());
     const { mode, dto: nodeCheck } = await noteSvc.updateCheckWithRow(uid, {
       vault,
@@ -325,7 +330,7 @@ export async function handleNoteCheck(
         Codes.Success.withData({
           path: nodeCheck?.path ?? path,
           pathHash: nodeCheck?.pathHash ?? pathHash,
-        }),
+        }).withVault(vault),
         WSSendAction.NoteSyncNeedPush
       );
       return;
@@ -344,7 +349,7 @@ export async function handleNoteCheck(
     }
     ctx.toResponse(Codes.SuccessNoUpdate.withVault(vault));
   } catch (e) {
-    ctx.toResponse(isAppCode(e) ? e : Codes.ErrorNoteUpdateCheckFailed.withDetails(String(e)));
+    ctx.toResponse(toSafeAppCode(ctx.config, Codes.ErrorNoteUpdateCheckFailed, e));
   }
 }
 
@@ -391,7 +396,7 @@ export async function handleNoteDelete(
       WSSendAction.NoteSyncDelete
     );
   } catch (e) {
-    ctx.toResponse(isAppCode(e) ? e : Codes.ErrorNoteDeleteFailed.withDetails(String(e)));
+    ctx.toResponse(toSafeAppCode(ctx.config, Codes.ErrorNoteDeleteFailed, e));
   }
 }
 
@@ -448,7 +453,7 @@ export async function handleNoteRename(
       WSSendAction.NoteSyncRename
     );
   } catch (e) {
-    ctx.toResponse(isAppCode(e) ? e : Codes.ErrorRenameNoteTargetExist.withDetails(String(e)));
+    ctx.toResponse(toSafeAppCode(ctx.config, Codes.ErrorRenameNoteTargetExist, e));
   }
 }
 
@@ -523,10 +528,33 @@ export async function handleNoteSync(
   if (!collected) return;
 
   const uid = ctx.meta.uid;
-  await new VaultService(ctx.env).getOrCreate(uid, vault);
+  const hasWrite = verifyPermissions(ctx.meta.scope, "ws", ctx.meta.clientType, "note_w");
+  const vaultSvc = new VaultService(ctx.env);
+  const syncStartTime = nowMilli();
+  if (hasWrite) {
+    await vaultSvc.getOrCreate(uid, vault);
+  } else {
+    const existingVault = await vaultSvc.getByName(uid, vault);
+    if (!existingVault) {
+      ctx.meta.isFirstSync = true;
+      ctx.saveMeta();
+      ctx.toResponse(
+        Codes.Success.withData({
+          lastTime: syncStartTime,
+          needUploadCount: 0,
+          needModifyCount: 0,
+          needSyncMtimeCount: 0,
+          needDeleteCount: 0,
+        })
+          .withVault(vault)
+          .withContext(context),
+        WSSendAction.NoteSyncEnd
+      );
+      return;
+    }
+  }
   const noteSvc = new NoteService(ctx.env, ctx.config, ctx.clientMeta());
 
-  const syncStartTime = nowMilli();
   const list = await noteSvc.listByLastTimeMeta(uid, vault, lastTime);
 
   const cNotes = new Map<string, NoteCheckItem>();
@@ -542,10 +570,9 @@ export async function handleNoteSync(
   let needSyncMtimeCount = 0;
   let needDeleteCount = 0;
   const cDelKeys = new Set<string>();
-  const hasWrite = verifyPermissions(ctx.meta.scope, "ws", ctx.meta.clientType, "note_w");
 
-  // 处理客户端删除的笔记
-  if (collected.delItems.length > 0) {
+  // 处理客户端删除的笔记（只读客户端严禁删除或广播删除）
+  if (hasWrite && collected.delItems.length > 0) {
     const existsMap = await noteSvc.existsBatch(
       uid,
       vault,
@@ -554,7 +581,6 @@ export async function handleNoteSync(
     for (const del of collected.delItems) {
       cDelKeys.add(del.pathHash);
       if (existsMap[del.pathHash]) {
-        if (!hasWrite) continue;
         try {
           const deleted = await noteSvc.delete(uid, {
             vault,
@@ -756,10 +782,7 @@ export async function handleNoteSync(
       ackedPage: 0,
       window: ctx.meta.protoVersion >= 2 ? clampPipelineWindow(ctx.config.app.pipelineWindowDown) : 0,
       updatedAt: Date.now(),
-      fillContent: async (noteId: number) => {
-        const full = await noteSvc.getById(uid, noteId);
-        return full.content;
-      },
+      fillContents: (noteIds: number[]) => noteSvc.getContentsByIds(uid, noteIds),
     });
   }
 }

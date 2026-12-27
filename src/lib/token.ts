@@ -1,4 +1,9 @@
 import { Codes } from "./code";
+import { base64UrlDecode, base64UrlEncode } from "./encoding";
+import { timingSafeEqualBytes } from "./security";
+
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
 
 export const DEFAULT_TOKEN_ISSUER = "fast-note-sync-service";
 
@@ -22,24 +27,6 @@ export interface ShareEntity {
   expiresAt: Date;
 }
 
-function base64UrlEncode(bytes: Uint8Array): string {
-  let binary = "";
-  for (let i = 0; i < bytes.length; i++) {
-    binary += String.fromCharCode(bytes[i]);
-  }
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
-}
-
-function base64UrlDecode(str: string): Uint8Array {
-  const padded = str.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (str.length % 4)) % 4);
-  const binary = atob(padded);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return bytes;
-}
-
 async function hmacSha256(keyBytes: Uint8Array, data: Uint8Array): Promise<Uint8Array> {
   const key = await crypto.subtle.importKey(
     "raw",
@@ -50,15 +37,6 @@ async function hmacSha256(keyBytes: Uint8Array, data: Uint8Array): Promise<Uint8
   );
   const sig = await crypto.subtle.sign("HMAC", key, data);
   return new Uint8Array(sig);
-}
-
-function timingSafeEqual(a: Uint8Array, b: Uint8Array): boolean {
-  if (a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i++) {
-    diff |= a[i] ^ b[i];
-  }
-  return diff === 0;
 }
 
 /** 生成兼容原版 golang-jwt HS256 的用户 JWT Token */
@@ -88,14 +66,13 @@ export async function generateUserToken(opts: {
     iat: nowSec,
   };
 
-  const enc = new TextEncoder();
-  const signingInput = `${base64UrlEncode(enc.encode(JSON.stringify(header)))}.${base64UrlEncode(enc.encode(JSON.stringify(payload)))}`;
-  const keyBytes = enc.encode(`${opts.secretKey}_${opts.machineId}`);
-  const sig = await hmacSha256(keyBytes, enc.encode(signingInput));
+  const signingInput = `${base64UrlEncode(textEncoder.encode(JSON.stringify(header)))}.${base64UrlEncode(textEncoder.encode(JSON.stringify(payload)))}`;
+  const keyBytes = textEncoder.encode(`${opts.secretKey}_${opts.machineId}`);
+  const sig = await hmacSha256(keyBytes, textEncoder.encode(signingInput));
   return `${signingInput}.${base64UrlEncode(sig)}`;
 }
 
-/** 解析并校验用户 JWT Token（100% 兼容原版 ParseTokenWithKey） */
+/** 解析并校验用户 JWT Token（100% 兼容原版 ParseTokenWithKey，强制校验 exp 与 nbf） */
 export async function parseUserToken(
   tokenString: string,
   secretKey: string,
@@ -106,14 +83,11 @@ export async function parseUserToken(
     throw Codes.ErrorInvalidUserAuthToken;
   }
 
-  const enc = new TextEncoder();
-  const dec = new TextDecoder();
-
   let header: { alg?: string };
   let payload: UserEntity;
   try {
-    header = JSON.parse(dec.decode(base64UrlDecode(parts[0]))) as { alg?: string };
-    payload = JSON.parse(dec.decode(base64UrlDecode(parts[1]))) as UserEntity;
+    header = JSON.parse(textDecoder.decode(base64UrlDecode(parts[0]))) as { alg?: string };
+    payload = JSON.parse(textDecoder.decode(base64UrlDecode(parts[1]))) as UserEntity;
   } catch {
     throw Codes.ErrorInvalidUserAuthToken;
   }
@@ -123,8 +97,8 @@ export async function parseUserToken(
   }
 
   const signingInput = `${parts[0]}.${parts[1]}`;
-  const keyBytes = enc.encode(`${secretKey}_${machineId}`);
-  const expectedSig = await hmacSha256(keyBytes, enc.encode(signingInput));
+  const keyBytes = textEncoder.encode(`${secretKey}_${machineId}`);
+  const expectedSig = await hmacSha256(keyBytes, textEncoder.encode(signingInput));
   let actualSig: Uint8Array;
   try {
     actualSig = base64UrlDecode(parts[2]);
@@ -132,13 +106,19 @@ export async function parseUserToken(
     throw Codes.ErrorInvalidUserAuthToken;
   }
 
-  if (!timingSafeEqual(expectedSig, actualSig)) {
+  if (!timingSafeEqualBytes(expectedSig, actualSig)) {
     throw Codes.ErrorInvalidUserAuthToken;
   }
 
   const nowSec = Math.floor(Date.now() / 1000);
-  if (typeof payload.exp === "number" && nowSec > payload.exp) {
+  if (typeof payload.exp !== "number" || !Number.isFinite(payload.exp)) {
+    throw Codes.ErrorInvalidUserAuthToken;
+  }
+  if (nowSec > payload.exp) {
     throw Codes.ErrorTokenExpired;
+  }
+  if (typeof payload.nbf === "number" && Number.isFinite(payload.nbf) && nowSec < payload.nbf - 60) {
+    throw Codes.ErrorInvalidUserAuthToken;
   }
 
   // 兼容 jti 或 uid 提取
@@ -174,7 +154,7 @@ export async function generateShareToken(opts: {
   view.setBigUint64(8, BigInt(opts.uid), false);
   view.setBigUint64(16, expiresAtSec, false);
 
-  const keyRaw = new TextEncoder().encode(`${opts.shareTokenKey}_${opts.machineId}`);
+  const keyRaw = textEncoder.encode(`${opts.shareTokenKey}_${opts.machineId}`);
   const shaKey = new Uint8Array(await crypto.subtle.digest("SHA-256", keyRaw));
   const mac = await hmacSha256(shaKey, payload);
   const tag = mac.subarray(0, 16);
@@ -204,11 +184,11 @@ export async function parseShareToken(
 
   const payload = data.subarray(0, 24);
   const tag = data.subarray(24, 40);
-  const keyRaw = new TextEncoder().encode(`${shareTokenKey}_${machineId}`);
+  const keyRaw = textEncoder.encode(`${shareTokenKey}_${machineId}`);
   const shaKey = new Uint8Array(await crypto.subtle.digest("SHA-256", keyRaw));
   const expected = (await hmacSha256(shaKey, payload)).subarray(0, 16);
 
-  if (!timingSafeEqual(tag, expected)) {
+  if (!timingSafeEqualBytes(tag, expected)) {
     throw new Error("invalid token signature");
   }
 

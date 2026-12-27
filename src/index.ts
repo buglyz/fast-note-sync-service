@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import type { Env } from "./types/env";
-import { Codes, isAppCode } from "./lib/code";
+import { Codes } from "./lib/code";
+import { toSafeAppCode } from "./lib/security";
 import { baseMiddleware } from "./http/middleware";
 import { respond, type AppVariables } from "./http/context";
 import { createAuthUserRoutes } from "./http/routes/auth-user";
@@ -21,12 +22,9 @@ export function createApp(): Hono<{ Bindings: Env; Variables: AppVariables }> {
 
   app.use("*", baseMiddleware);
 
-  // 全局异常兜底（返回标准 Res 结构）
+  // 全局异常兜底（返回标准 Res 结构，release 模式下脱敏未知内部错误细节）
   app.onError((err, c) => {
-    if (isAppCode(err)) {
-      return respond(c, err);
-    }
-    return respond(c, Codes.ErrorServerInternal.withDetails(err.message || String(err)));
+    return respond(c, toSafeAppCode(c.get("config"), Codes.ErrorServerInternal, err));
   });
 
   // WebSocket 实时同步入口直接转发到 Durable Object SyncHubDO

@@ -4,6 +4,18 @@
 
 const FILE_HASH_THRESHOLD = 10 * 1024 * 1024; // 10MB
 const FILE_HASH_SLICE_SIZE = 5 * 1024 * 1024; // 5MB
+const textEncoder = new TextEncoder();
+
+const MD5_S = new Uint8Array([
+  7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+  5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+  4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+  6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+]);
+const MD5_K = new Uint32Array(64);
+for (let i = 0; i < 64; i++) {
+  MD5_K[i] = Math.floor(Math.abs(Math.sin(i + 1)) * 0x100000000) >>> 0;
+}
 
 /** 字符串 32 位滚动哈希（按 UTF-16 code unit 计算，与插件 hashContent & Go EncodeHash32 完全一致） */
 export function encodeHash32(content: string): string {
@@ -64,12 +76,12 @@ export function computeRollingHashChunks(chunks: Uint8Array[]): string {
 
 /** 计算 UTF-8 字节长度（对齐 Go len(string)） */
 export function utf8ByteLength(str: string): number {
-  return new TextEncoder().encode(str).byteLength;
+  return textEncoder.encode(str).byteLength;
 }
 
 /** SHA-256 十六进制字符串 */
 export async function sha256Hex(input: string | Uint8Array): Promise<string> {
-  const bytes = typeof input === "string" ? new TextEncoder().encode(input) : input;
+  const bytes = typeof input === "string" ? textEncoder.encode(input) : input;
   const digest = await crypto.subtle.digest("SHA-256", bytes);
   return bytesToHex(new Uint8Array(digest));
 }
@@ -84,7 +96,7 @@ export function bytesToHex(bytes: Uint8Array): string {
 
 /** 纯 JS RFC1321 MD5（Cloudflare Workers WebCrypto 不支持 MD5，用于兼容 ETag/签名等） */
 export function encodeMD5(input: string | Uint8Array): string {
-  const msg = typeof input === "string" ? new TextEncoder().encode(input) : input;
+  const msg = typeof input === "string" ? textEncoder.encode(input) : input;
   const origBitLen = msg.length * 8;
   const padLen = ((56 - ((msg.length + 1) % 64)) + 64) % 64;
   const padded = new Uint8Array(msg.length + 1 + padLen + 8);
@@ -98,17 +110,6 @@ export function encodeMD5(input: string | Uint8Array): string {
   let b0 = 0xefcdab89;
   let c0 = 0x98badcfe;
   let d0 = 0x10325476;
-
-  const s = [
-    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
-    5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
-    4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
-    6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
-  ];
-  const K = new Uint32Array(64);
-  for (let i = 0; i < 64; i++) {
-    K[i] = Math.floor(Math.abs(Math.sin(i + 1)) * 0x100000000) >>> 0;
-  }
 
   const M = new Uint32Array(16);
   for (let offset = 0; offset < padded.length; offset += 64) {
@@ -135,11 +136,11 @@ export function encodeMD5(input: string | Uint8Array): string {
         F = C ^ (B | ~D);
         g = (7 * i) % 16;
       }
-      const sum = (F + A + K[i] + M[g]) >>> 0;
+      const sum = (F + A + MD5_K[i] + M[g]) >>> 0;
       A = D;
       D = C;
       C = B;
-      B = (B + ((sum << s[i]) | (sum >>> (32 - s[i])))) >>> 0;
+      B = (B + ((sum << MD5_S[i]) | (sum >>> (32 - MD5_S[i])))) >>> 0;
     }
     a0 = (a0 + A) >>> 0;
     b0 = (b0 + B) >>> 0;

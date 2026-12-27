@@ -2,6 +2,7 @@ import type { AppConfig, Env } from "../types/env";
 import { Codes } from "../lib/code";
 import { encodeHash32, encodeHash32Bytes } from "../lib/hash";
 import { getBaseName, getParentDir, guessContentType, trimSlashes, validateSafeRelPath } from "../lib/path";
+import { escapeSqlLike } from "../lib/security";
 import { isStaleRevive } from "../lib/stale-guard";
 import { formatTimex, nowMilli, nowTimex, parseDurationMs } from "../lib/time";
 import { VaultService } from "./vault-service";
@@ -61,8 +62,28 @@ export class FileService {
     };
   }
 
-  buildR2Key(uid: number, vaultId: number, pathHash: string): string {
-    return `files/u_${uid}/v_${vaultId}/${pathHash}`;
+  /** 使用不可变 UUID 对象键，防止重命名复用旧路径后重传覆盖仍被引用的 R2 对象 */
+  buildR2Key(uid: number, vaultId: number, _pathHash?: string): string {
+    return `files/u_${uid}/v_${vaultId}/${crypto.randomUUID()}`;
+  }
+
+  /** 前置校验墓碑闸门，避免先组装写入 R2 后再被拒绝导致对象覆盖或泄漏 */
+  async isStaleRevivePath(
+    uid: number,
+    vault: string,
+    pathHash: string,
+    mtime: number,
+    ctime: number
+  ): Promise<boolean> {
+    const vaultRow = await this.vaultSvc.getByName(uid, vault);
+    if (!vaultRow) return false;
+    const existing = await this.env.DB.prepare(
+      "SELECT action, updated_timestamp FROM file WHERE uid = ? AND vault_id = ? AND path_hash = ? LIMIT 1"
+    )
+      .bind(uid, vaultRow.id, pathHash)
+      .first<{ action: string; updated_timestamp: number }>();
+    if (!existing || existing.action !== "delete") return false;
+    return isStaleRevive(mtime, ctime, existing.updated_timestamp);
   }
 
   async get(
@@ -70,7 +91,7 @@ export class FileService {
     params: { vault: string; path?: string; pathHash?: string; isRecycle?: boolean }
   ): Promise<FileDTO> {
     const vaultId = await this.vaultSvc.mustGetId(uid, params.vault);
-    const ph = params.pathHash || (params.path ? encodeHash32(params.path) : "");
+    const ph = params.path ? encodeHash32(params.path) : params.pathHash || "";
     if (!ph) throw Codes.ErrorInvalidParams;
     const filter = params.isRecycle ? "action = 'delete'" : "action != 'delete'";
 
@@ -84,7 +105,9 @@ export class FileService {
   }
 
   async getById(uid: number, id: number): Promise<FileDTO> {
-    const row = await this.env.DB.prepare("SELECT * FROM file WHERE id = ? AND uid = ?")
+    const row = await this.env.DB.prepare(
+      "SELECT * FROM file WHERE id = ? AND uid = ? AND action != 'delete'"
+    )
       .bind(id, uid)
       .first<FileRow>();
     if (!row) throw Codes.ErrorFileNotFound;
@@ -141,7 +164,7 @@ export class FileService {
   ): Promise<{ isNew: boolean; file: FileDTO }> {
     if (!validateSafeRelPath(params.path)) throw Codes.ErrorInvalidPath;
     const vault = await this.vaultSvc.getOrCreate(uid, params.vault);
-    const ph = params.pathHash || encodeHash32(params.path);
+    const ph = encodeHash32(params.path);
     const nowMs = nowMilli();
     const now = nowTimex();
 
@@ -157,15 +180,15 @@ export class FileService {
       let action = "modify";
       if (existing.action === "delete") {
         if (isStaleRevive(params.mtime, params.ctime, existing.updated_timestamp)) {
+          if (params.savePath && params.savePath !== existing.save_path) {
+            await this.deleteR2IfUnreferenced(uid, 0, params.savePath);
+          }
           throw Codes.ErrorStaleReviveRejected;
         }
         action = "create";
       }
 
-      if (existing.save_path && existing.save_path !== params.savePath) {
-        await this.env.BUCKET.delete(existing.save_path).catch(() => {});
-      }
-
+      const oldSavePath = existing.save_path;
       await this.env.DB.prepare(
         `UPDATE file
          SET path = ?, path_hash = ?, fid = ?, content_hash = ?, save_path = ?, size = ?,
@@ -189,7 +212,17 @@ export class FileService {
         )
         .run();
 
-      await this.vaultSvc.refreshFileStats(uid, vault.id);
+      if (oldSavePath && oldSavePath !== params.savePath) {
+        await this.deleteR2IfUnreferenced(uid, existing.id, oldSavePath);
+      }
+
+      const wasDeleted = existing.action === "delete";
+      await this.vaultSvc.adjustFileStats(
+        uid,
+        vault.id,
+        wasDeleted ? 1 : 0,
+        wasDeleted ? params.size : params.size - existing.size
+      );
       await this.syncLogSvc.log({
         uid,
         vaultId: vault.id,
@@ -228,7 +261,7 @@ export class FileService {
       )
       .run();
 
-    await this.vaultSvc.refreshFileStats(uid, vault.id);
+    await this.vaultSvc.adjustFileStats(uid, vault.id, 1, params.size);
     await this.syncLogSvc.log({
       uid,
       vaultId: vault.id,
@@ -253,7 +286,15 @@ export class FileService {
   ): Promise<FileDTO> {
     if (!validateSafeRelPath(params.path)) throw Codes.ErrorInvalidPath;
     const vault = await this.vaultSvc.getOrCreate(uid, params.vault);
-    const ph = params.pathHash || encodeHash32(params.path);
+    const ph = encodeHash32(params.path);
+    const nowMs = nowMilli();
+    const ctime = params.ctime || nowMs;
+    const mtime = params.mtime || nowMs;
+
+    if (await this.isStaleRevivePath(uid, params.vault, ph, mtime, ctime)) {
+      throw Codes.ErrorStaleReviveRejected;
+    }
+
     const contentHash = encodeHash32Bytes(params.bytes);
     const r2Key = this.buildR2Key(uid, vault.id, ph);
 
@@ -261,18 +302,22 @@ export class FileService {
       httpMetadata: { contentType: guessContentType(params.path) },
     });
 
-    const nowMs = nowMilli();
-    const { file } = await this.uploadComplete(uid, {
-      vault: params.vault,
-      path: params.path,
-      pathHash: ph,
-      contentHash,
-      savePath: r2Key,
-      size: params.bytes.byteLength,
-      ctime: params.ctime || nowMs,
-      mtime: params.mtime || nowMs,
-    });
-    return file;
+    try {
+      const { file } = await this.uploadComplete(uid, {
+        vault: params.vault,
+        path: params.path,
+        pathHash: ph,
+        contentHash,
+        savePath: r2Key,
+        size: params.bytes.byteLength,
+        ctime,
+        mtime,
+      });
+      return file;
+    } catch (err) {
+      await this.env.BUCKET.delete(r2Key).catch(() => {});
+      throw err;
+    }
   }
 
   async getContentInfo(
@@ -280,6 +325,7 @@ export class FileService {
     params: { vault: string; path: string; pathHash?: string; isRecycle?: boolean }
   ): Promise<{
     r2Key: string;
+    path: string;
     contentType: string;
     mtime: number;
     etag: string;
@@ -289,6 +335,7 @@ export class FileService {
     const file = await this.get(uid, params);
     return {
       r2Key: file.savePath,
+      path: file.path,
       contentType: guessContentType(file.path),
       mtime: file.mtime,
       etag: `"${file.contentHash}"`,
@@ -299,7 +346,7 @@ export class FileService {
 
   async delete(uid: number, params: { vault: string; path: string; pathHash?: string }): Promise<FileDTO> {
     const vaultId = await this.vaultSvc.mustGetId(uid, params.vault);
-    const ph = params.pathHash || encodeHash32(params.path);
+    const ph = params.path ? encodeHash32(params.path) : params.pathHash || "";
     const existing = await this.env.DB.prepare(
       "SELECT * FROM file WHERE uid = ? AND vault_id = ? AND path_hash = ? LIMIT 1"
     )
@@ -328,13 +375,17 @@ export class FileService {
 
     const nowMs = nowMilli();
     const now = nowTimex();
-    await this.env.DB.prepare(
-      "UPDATE file SET action = 'delete', rename = 0, updated_timestamp = ?, updated_at = ? WHERE id = ? AND uid = ?"
-    )
-      .bind(nowMs, now, existing.id, uid)
-      .run();
+    // 软删除附件时同步吊销关联的附件分享记录
+    await this.env.DB.batch([
+      this.env.DB.prepare(
+        "UPDATE file SET action = 'delete', rename = 0, updated_timestamp = ?, updated_at = ? WHERE id = ? AND uid = ?"
+      ).bind(nowMs, now, existing.id, uid),
+      this.env.DB.prepare(
+        "UPDATE user_share SET status = 2, updated_at = ? WHERE uid = ? AND res_type = 'file' AND res_id = ? AND status = 1"
+      ).bind(now, uid, existing.id),
+    ]);
 
-    await this.vaultSvc.refreshFileStats(uid, vaultId);
+    await this.vaultSvc.adjustFileStats(uid, vaultId, -1, -existing.size);
     await this.syncLogSvc.log({
       uid,
       vaultId,
@@ -352,7 +403,7 @@ export class FileService {
 
   async restore(uid: number, params: { vault: string; path: string; pathHash?: string }): Promise<FileDTO> {
     const vaultId = await this.vaultSvc.mustGetId(uid, params.vault);
-    const ph = params.pathHash || encodeHash32(params.path);
+    const ph = params.path ? encodeHash32(params.path) : params.pathHash || "";
     const row = await this.env.DB.prepare(
       "SELECT * FROM file WHERE uid = ? AND vault_id = ? AND path_hash = ? AND action = 'delete' LIMIT 1"
     )
@@ -369,7 +420,7 @@ export class FileService {
       .bind(fid, nowMs, nowMs, now, row.id, uid)
       .run();
 
-    await this.vaultSvc.refreshFileStats(uid, vaultId);
+    await this.vaultSvc.adjustFileStats(uid, vaultId, 1, row.size);
     const updated = (await this.env.DB.prepare("SELECT * FROM file WHERE id = ?").bind(row.id).first<FileRow>())!;
     return this.toDTO(updated);
   }
@@ -385,8 +436,8 @@ export class FileService {
     }
 
     const vaultId = await this.vaultSvc.mustGetId(uid, params.vault);
-    const newPh = params.pathHash || encodeHash32(newPath);
-    const oldPh = params.oldPathHash || encodeHash32(oldPath);
+    const newPh = encodeHash32(newPath);
+    const oldPh = oldPath ? encodeHash32(oldPath) : params.oldPathHash || "";
 
     const existTarget = await this.env.DB.prepare(
       "SELECT * FROM file WHERE uid = ? AND vault_id = ? AND path_hash = ? LIMIT 1"
@@ -408,33 +459,70 @@ export class FileService {
     const now = nowTimex();
     const newFid = await this.folderSvc.ensurePathFid(uid, vaultId, getParentDir(newPath));
 
-    await this.env.DB.prepare(
+    const markOldDeletedStmt = this.env.DB.prepare(
       "UPDATE file SET action = 'delete', rename = 1, updated_timestamp = ?, updated_at = ? WHERE id = ? AND uid = ?"
-    )
-      .bind(nowMs, now, oldRow.id, uid)
-      .run();
+    ).bind(nowMs, now, oldRow.id, uid);
 
-    // 复用同一 R2 save_path（无需拷贝大二进制对象）
+    // 原子化重命名并复用不可变 R2 save_path（无需拷贝大二进制对象，旧路径新上传会生成新 UUID Key）
     let newId: number;
     if (existTarget) {
-      await this.env.DB.prepare(
-        `UPDATE file
-         SET action = 'create', rename = 0, path = ?, path_hash = ?, fid = ?, content_hash = ?, save_path = ?,
-             size = ?, ctime = ?, mtime = ?, updated_timestamp = ?, updated_at = ?
-         WHERE id = ? AND uid = ?`
-      )
-        .bind(newPath, newPh, newFid, oldRow.content_hash, oldRow.save_path, oldRow.size, oldRow.ctime, oldRow.mtime, nowMs, now, existTarget.id, uid)
-        .run();
+      await this.env.DB.batch([
+        markOldDeletedStmt,
+        this.env.DB.prepare(
+          `UPDATE file
+           SET action = 'create', rename = 0, path = ?, path_hash = ?, fid = ?, content_hash = ?, save_path = ?,
+               size = ?, ctime = ?, mtime = ?, updated_timestamp = ?, updated_at = ?
+           WHERE id = ? AND uid = ?`
+        ).bind(
+          newPath,
+          newPh,
+          newFid,
+          oldRow.content_hash,
+          oldRow.save_path,
+          oldRow.size,
+          oldRow.ctime,
+          oldRow.mtime,
+          nowMs,
+          now,
+          existTarget.id,
+          uid
+        ),
+        this.env.DB.prepare(
+          "UPDATE user_share SET res_id = ?, updated_at = ? WHERE uid = ? AND res_type = 'file' AND res_id = ?"
+        ).bind(existTarget.id, now, uid, oldRow.id),
+      ]);
       newId = existTarget.id;
     } else {
-      const res = await this.env.DB.prepare(
-        `INSERT INTO file
-          (uid, vault_id, action, fid, path, path_hash, content_hash, save_path, rename, size, ctime, mtime, updated_timestamp, created_at, updated_at)
-         VALUES (?, ?, 'create', ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`
-      )
-        .bind(uid, vaultId, newFid, newPath, newPh, oldRow.content_hash, oldRow.save_path, oldRow.size, oldRow.ctime, oldRow.mtime, nowMs, now, now)
-        .run();
-      newId = Number(res.meta?.last_row_id ?? 0);
+      const results = await this.env.DB.batch([
+        markOldDeletedStmt,
+        this.env.DB.prepare(
+          `INSERT INTO file
+            (uid, vault_id, action, fid, path, path_hash, content_hash, save_path, rename, size, ctime, mtime, updated_timestamp, created_at, updated_at)
+           VALUES (?, ?, 'create', ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`
+        ).bind(
+          uid,
+          vaultId,
+          newFid,
+          newPath,
+          newPh,
+          oldRow.content_hash,
+          oldRow.save_path,
+          oldRow.size,
+          oldRow.ctime,
+          oldRow.mtime,
+          nowMs,
+          now,
+          now
+        ),
+      ]);
+      newId = Number((results[1] as { meta?: { last_row_id?: number } })?.meta?.last_row_id ?? 0);
+      if (newId > 0) {
+        await this.env.DB.prepare(
+          "UPDATE user_share SET res_id = ?, updated_at = ? WHERE uid = ? AND res_type = 'file' AND res_id = ?"
+        )
+          .bind(newId, now, uid, oldRow.id)
+          .run();
+      }
     }
 
     await this.vaultSvc.refreshFileStats(uid, vaultId);
@@ -462,8 +550,8 @@ export class FileService {
       where.push("action != 'delete'");
     }
     if (params.keyword?.trim()) {
-      where.push("path LIKE ?");
-      binds.push(`%${params.keyword.trim()}%`);
+      where.push("path LIKE ? ESCAPE '\\'");
+      binds.push(`%${escapeSqlLike(params.keyword.trim())}%`);
     }
 
     const sortColMap: Record<string, string> = { mtime: "mtime", ctime: "ctime", path: "path", size: "size", updatedAt: "updated_at" };
@@ -554,26 +642,44 @@ export class FileService {
   async recycleClear(uid: number, params: { vault: string; path?: string; pathHash?: string }): Promise<void> {
     const vaultId = await this.vaultSvc.mustGetId(uid, params.vault);
     if (params.path || params.pathHash) {
-      const ph = params.pathHash || encodeHash32(params.path ?? "");
+      const ph = params.path ? encodeHash32(params.path) : params.pathHash || "";
       const row = await this.env.DB.prepare(
         "SELECT id, save_path FROM file WHERE uid = ? AND vault_id = ? AND path_hash = ? AND action = 'delete' LIMIT 1"
       )
         .bind(uid, vaultId, ph)
         .first<{ id: number; save_path: string }>();
       if (!row) return;
-      await this.deleteR2IfUnreferenced(uid, row.id, row.save_path);
       await this.env.DB.prepare("DELETE FROM file WHERE id = ? AND uid = ?").bind(row.id, uid).run();
+      await this.deleteR2IfUnreferenced(uid, row.id, row.save_path);
       return;
     }
 
-    const rows = await this.env.DB.prepare(
-      "SELECT id, save_path FROM file WHERE uid = ? AND vault_id = ? AND action = 'delete'"
-    )
-      .bind(uid, vaultId)
-      .all<{ id: number; save_path: string }>();
-    for (const r of rows.results ?? []) {
-      await this.deleteR2IfUnreferenced(uid, r.id, r.save_path);
-      await this.env.DB.prepare("DELETE FROM file WHERE id = ? AND uid = ?").bind(r.id, uid).run();
+    // 分批删除 D1 记录，再按未引用键批量 BUCKET.delete(keys[])
+    const BATCH_LIMIT = 200;
+    const IN_CHUNK = 80;
+    while (true) {
+      const rows = await this.env.DB.prepare(
+        "SELECT id, save_path FROM file WHERE uid = ? AND vault_id = ? AND action = 'delete' LIMIT ?"
+      )
+        .bind(uid, vaultId, BATCH_LIMIT)
+        .all<{ id: number; save_path: string }>();
+      const list = rows.results ?? [];
+      if (list.length === 0) break;
+
+      const ids = list.map((r) => r.id);
+      for (let i = 0; i < ids.length; i += IN_CHUNK) {
+        const slice = ids.slice(i, i + IN_CHUNK);
+        await this.env.DB.prepare(
+          `DELETE FROM file WHERE uid = ? AND id IN (${slice.map(() => "?").join(",")})`
+        )
+          .bind(uid, ...slice)
+          .run();
+      }
+
+      const candidateKeys = Array.from(new Set(list.map((r) => r.save_path).filter(Boolean)));
+      await this.deleteR2KeysIfUnreferenced(uid, candidateKeys);
+
+      if (list.length < BATCH_LIMIT) break;
     }
   }
 
@@ -589,21 +695,73 @@ export class FileService {
     }
   }
 
+  /** 批量检查一组 R2 save_path 是否已无任何数据库行引用，并批量从 R2 删除 */
+  private async deleteR2KeysIfUnreferenced(uid: number, savePaths: string[]): Promise<void> {
+    if (savePaths.length === 0) return;
+    const stillReferenced = new Set<string>();
+    const IN_CHUNK = 80;
+    for (let i = 0; i < savePaths.length; i += IN_CHUNK) {
+      const slice = savePaths.slice(i, i + IN_CHUNK);
+      const rows = await this.env.DB.prepare(
+        `SELECT DISTINCT save_path FROM file WHERE uid = ? AND save_path IN (${slice.map(() => "?").join(",")})`
+      )
+        .bind(uid, ...slice)
+        .all<{ save_path: string }>();
+      for (const r of rows.results ?? []) {
+        stillReferenced.add(r.save_path);
+      }
+    }
+    const toDelete = savePaths.filter((k) => !stillReferenced.has(k));
+    for (let i = 0; i < toDelete.length; i += 500) {
+      await this.env.BUCKET.delete(toDelete.slice(i, i + 500)).catch(() => {});
+    }
+  }
+
   async cleanupExpiredSoftDeletes(retentionStr: string): Promise<number> {
     if (!retentionStr || retentionStr === "0") return 0;
     const ms = parseDurationMs(retentionStr, 90 * 86400 * 1000);
     if (ms <= 0) return 0;
     const cutoff = Date.now() - ms;
-    const rows = await this.env.DB.prepare(
-      "SELECT id, uid, save_path FROM file WHERE action = 'delete' AND updated_timestamp > 0 AND updated_timestamp < ?"
-    )
-      .bind(cutoff)
-      .all<{ id: number; uid: number; save_path: string }>();
-    const list = rows.results ?? [];
-    for (const r of list) {
-      await this.deleteR2IfUnreferenced(r.uid, r.id, r.save_path);
-      await this.env.DB.prepare("DELETE FROM file WHERE id = ?").bind(r.id).run();
+    const BATCH_LIMIT = 200;
+    const IN_CHUNK = 80;
+    let totalCleaned = 0;
+
+    for (let round = 0; round < 10; round++) {
+      const rows = await this.env.DB.prepare(
+        "SELECT id, uid, save_path FROM file WHERE action = 'delete' AND updated_timestamp > 0 AND updated_timestamp < ? LIMIT ?"
+      )
+        .bind(cutoff, BATCH_LIMIT)
+        .all<{ id: number; uid: number; save_path: string }>();
+      const list = rows.results ?? [];
+      if (list.length === 0) break;
+
+      const ids = list.map((r) => r.id);
+      for (let i = 0; i < ids.length; i += IN_CHUNK) {
+        const slice = ids.slice(i, i + IN_CHUNK);
+        await this.env.DB.prepare(
+          `DELETE FROM file WHERE id IN (${slice.map(() => "?").join(",")})`
+        )
+          .bind(...slice)
+          .run();
+      }
+
+      const keysByUid = new Map<number, Set<string>>();
+      for (const r of list) {
+        if (!r.save_path) continue;
+        let set = keysByUid.get(r.uid);
+        if (!set) {
+          set = new Set<string>();
+          keysByUid.set(r.uid, set);
+        }
+        set.add(r.save_path);
+      }
+      for (const [uid, keySet] of keysByUid.entries()) {
+        await this.deleteR2KeysIfUnreferenced(uid, Array.from(keySet));
+      }
+
+      totalCleaned += list.length;
+      if (list.length < BATCH_LIMIT) break;
     }
-    return list.length;
+    return totalCleaned;
   }
 }

@@ -4,9 +4,57 @@ import type { SyncBatchEntry, SyncDownloadEntry, WsClientContext } from "./types
 
 const SYNC_BATCH_TTL_MS = 5 * 60 * 1000;
 const SYNC_DOWNLOAD_TTL_MS = 30 * 60 * 1000;
+const MAX_TOTAL_BATCHES = 500;
+const MAX_SYNC_BATCH_ITEMS = 50_000;
+const MAX_CACHE_ENTRIES_PER_CLIENT = 8;
 
-export function syncCacheKey(context: string, typeName: string): string {
-  return `${context}_${typeName}`;
+function enforcePerClientLimit<T extends { updatedAt: number }>(
+  cache: Map<string, T>,
+  uid: number,
+  traceId: string,
+  incomingKey: string
+): void {
+  if (cache.has(incomingKey)) return;
+  const prefix = `${uid}:${traceId}:`;
+  let count = 0;
+  let oldestKey: string | null = null;
+  let oldestTs = Infinity;
+  for (const [k, v] of cache.entries()) {
+    if (!k.startsWith(prefix)) continue;
+    count++;
+    if (v.updatedAt < oldestTs) {
+      oldestTs = v.updatedAt;
+      oldestKey = k;
+    }
+  }
+  if (count >= MAX_CACHE_ENTRIES_PER_CLIENT && oldestKey) {
+    cache.delete(oldestKey);
+  }
+}
+
+export function syncCacheKey(
+  uid: number,
+  traceId: string,
+  context: string,
+  typeName: string
+): string {
+  return `${uid}:${traceId}:${context}:${typeName}`;
+}
+
+/** 连接关闭或被踢下线时清理该连接的同步缓存条目，避免内存泄漏与残留消费 */
+export function clearSyncCachesForClient(
+  batchCache: Map<string, SyncBatchEntry>,
+  downloadCache: Map<string, SyncDownloadEntry>,
+  uid: number,
+  traceId: string
+): void {
+  const prefix = `${uid}:${traceId}:`;
+  for (const k of Array.from(batchCache.keys())) {
+    if (k.startsWith(prefix)) batchCache.delete(k);
+  }
+  for (const k of Array.from(downloadCache.keys())) {
+    if (k.startsWith(prefix)) downloadCache.delete(k);
+  }
 }
 
 export function evictExpiredCaches(
@@ -49,10 +97,26 @@ export function collectSyncBatch<TItem, TDel>(
     };
   }
 
+  if (
+    !Number.isInteger(opts.totalBatches) ||
+    opts.totalBatches > MAX_TOTAL_BATCHES ||
+    !Number.isInteger(opts.batchIndex) ||
+    opts.batchIndex < 0 ||
+    opts.batchIndex >= opts.totalBatches
+  ) {
+    ctx.toResponse(
+      Codes.ErrorInvalidParams.withDetails("Invalid sync batchIndex or totalBatches")
+        .withVault(opts.vault)
+        .withContext(opts.context)
+    );
+    return null;
+  }
+
   const cache = ctx.getBatchCache();
-  const key = syncCacheKey(opts.context, opts.typeName);
+  const key = syncCacheKey(ctx.meta.uid, ctx.meta.traceId, opts.context, opts.typeName);
   let entry = cache.get(key);
   if (!entry) {
+    enforcePerClientLimit(cache, ctx.meta.uid, ctx.meta.traceId, key);
     entry = {
       items: [],
       delItems: [],
@@ -66,6 +130,22 @@ export function collectSyncBatch<TItem, TDel>(
   }
 
   if (!entry.receivedIndexes.has(opts.batchIndex)) {
+    const nextTotalItems =
+      entry.items.length +
+      entry.delItems.length +
+      entry.missingItems.length +
+      opts.items.length +
+      opts.delItems.length +
+      opts.missingItems.length;
+    if (nextTotalItems > MAX_SYNC_BATCH_ITEMS) {
+      cache.delete(key);
+      ctx.toResponse(
+        Codes.ErrorInvalidParams.withDetails("Sync batch exceeds maximum item limit")
+          .withVault(opts.vault)
+          .withContext(opts.context)
+      );
+      return null;
+    }
     entry.receivedIndexes.add(opts.batchIndex);
     entry.items.push(...opts.items);
     entry.delItems.push(...opts.delItems);
@@ -104,7 +184,9 @@ export function storeSyncDownloadQueue(
 ): void {
   if (entry.messageQueue.length === 0) return;
   const cache = ctx.getDownloadCache();
-  cache.set(syncCacheKey(entry.context, entry.typeName), entry);
+  const key = syncCacheKey(ctx.meta.uid, ctx.meta.traceId, entry.context, entry.typeName);
+  enforcePerClientLimit(cache, ctx.meta.uid, ctx.meta.traceId, key);
+  cache.set(key, entry);
 }
 
 function getPageAction(typeName: SyncDownloadEntry["typeName"]): string {
@@ -131,8 +213,28 @@ async function sendSyncPage(
   const chunk = entry.messageQueue.slice(start, end);
   const isLast = end >= entry.messageQueue.length;
 
-  // 按需并行回填该页内尚未加载正文的笔记
-  if (entry.fillContent) {
+  // 按需批量回填该页内尚未加载正文的笔记（消除每页 200~800 路并发 D1 N+1 查询风暴）
+  if (entry.fillContents) {
+    const noteIds: number[] = [];
+    for (const msg of chunk) {
+      if (msg.noteId && msg.noteId > 0) noteIds.push(msg.noteId);
+    }
+    if (noteIds.length > 0) {
+      try {
+        const contentMap = await entry.fillContents(noteIds);
+        for (const msg of chunk) {
+          if (msg.noteId && msg.noteId > 0) {
+            const content = contentMap.get(msg.noteId);
+            if (content !== undefined) {
+              msg.data = { ...msg.data, content };
+            }
+          }
+        }
+      } catch {
+        // 批量回填失败保持降级不阻断分页推送
+      }
+    }
+  } else if (entry.fillContent) {
     const fill = entry.fillContent;
     const tasks: Promise<void>[] = [];
     for (const msg of chunk) {
@@ -195,7 +297,9 @@ async function pumpWindow(
     entry.sentPage++;
     entry.updatedAt = Date.now();
     if (isLast) {
-      ctx.getDownloadCache().delete(syncCacheKey(entry.context, entry.typeName));
+      ctx.getDownloadCache().delete(
+        syncCacheKey(ctx.meta.uid, ctx.meta.traceId, entry.context, entry.typeName)
+      );
       return;
     }
   }
@@ -208,7 +312,9 @@ export async function handleSyncPageAck(
   endAction: string,
   params: { context: string; vault: string; pageIndex: number }
 ): Promise<void> {
-  const entry = ctx.getDownloadCache().get(syncCacheKey(params.context, typeName));
+  const entry = ctx.getDownloadCache().get(
+    syncCacheKey(ctx.meta.uid, ctx.meta.traceId, params.context, typeName)
+  );
   if (!entry) {
     // 缓存过期/重启时主动回全 0 SyncEnd，防止客户端 15s 死循环重发
     const emptyEnd =

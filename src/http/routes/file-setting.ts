@@ -1,23 +1,28 @@
 import { Hono } from "hono";
 import type { Env } from "../../types/env";
-import { Codes, isAppCode } from "../../lib/code";
+import { Codes } from "../../lib/code";
 import { encodeHash32 } from "../../lib/hash";
+import { buildSafeAttachmentHeaders } from "../../lib/security";
 import { WSSendAction } from "../../lib/ws-actions";
 import { FileService } from "../../services/file-service";
 import { SettingService } from "../../services/setting-service";
 import { serializeFileDTO, serializeSettingDTO } from "../../services/types";
 import { broadcastToUserViaDO } from "../../ws/sync-hub-do";
 import {
+  assertVaultAccess,
   getClientMeta,
   parseBodyOrQuery,
   parsePageParams,
   respond,
+  respondError,
   respondList,
   toBool,
   toNum,
   type AppVariables,
 } from "../context";
 import { userAuthMiddleware } from "../middleware";
+
+const MAX_DIRECT_UPLOAD_BYTES = 25 * 1024 * 1024; // 25MB 直传上限，防止 Worker 128MB OOM
 
 export function createFileSettingRoutes(): Hono<{ Bindings: Env; Variables: AppVariables }> {
   const router = new Hono<{ Bindings: Env; Variables: AppVariables }>();
@@ -36,26 +41,34 @@ export function createFileSettingRoutes(): Hono<{ Bindings: Env; Variables: AppV
     const pathHash = c.req.query("pathHash") || (path ? encodeHash32(path) : "");
     const isRecycle = toBool(c.req.query("isRecycle"));
     if (!vault || (!path && !pathHash)) return respond(c, Codes.ErrorInvalidParams);
+    assertVaultAccess(c, vault);
 
     try {
       const fileSvc = new FileService(c.env, c.get("config"), getClientMeta(c));
       const info = await fileSvc.getContentInfo(user.uid, { vault, path, pathHash, isRecycle });
 
       if (c.req.header("If-None-Match") === info.etag) {
-        return c.body(null, 304, { ETag: info.etag });
+        return c.body(null, 304, {
+          ETag: info.etag,
+          "Cache-Control": "private, max-age=0, must-revalidate",
+          Vary: "Authorization, Token",
+        });
       }
 
       const obj = await c.env.BUCKET.get(info.r2Key);
       if (!obj) return c.text("Not Found", 404);
 
-      const headers = new Headers();
-      headers.set("Content-Type", info.contentType);
-      headers.set("Cache-Control", "public, s-maxage=31536000, max-age=31536000, must-revalidate");
-      headers.set("ETag", info.etag);
-      headers.set("Last-Modified", new Date(info.mtime).toUTCString());
+      const headers = buildSafeAttachmentHeaders({
+        contentType: info.contentType,
+        filePath: info.path || path,
+        etag: info.etag,
+        mtime: info.mtime,
+        cacheControl: "private, max-age=0, must-revalidate",
+        vary: "Authorization, Token",
+      });
       return new Response(obj.body, { status: 200, headers });
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.Failed.withDetails(String(e)));
+      return respondError(c, Codes.Failed, e);
     }
   });
 
@@ -67,6 +80,7 @@ export function createFileSettingRoutes(): Hono<{ Bindings: Env; Variables: AppV
     const pathHash = c.req.query("pathHash") || "";
     const isRecycle = toBool(c.req.query("isRecycle"));
     if (!vault || (!path && !pathHash)) return respond(c, Codes.ErrorInvalidParams);
+    assertVaultAccess(c, vault);
     try {
       const file = await new FileService(c.env, c.get("config"), getClientMeta(c)).get(user.uid, {
         vault,
@@ -76,7 +90,7 @@ export function createFileSettingRoutes(): Hono<{ Bindings: Env; Variables: AppV
       });
       return respond(c, Codes.Success.withData(serializeFileDTO(file)));
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.ErrorFileGetFailed.withDetails(String(e)));
+      return respondError(c, Codes.ErrorFileGetFailed, e);
     }
   });
 
@@ -84,12 +98,26 @@ export function createFileSettingRoutes(): Hono<{ Bindings: Env; Variables: AppV
   router.post("/file", async (c) => {
     const user = c.get("user")!;
     try {
+      const contentLen = Number.parseInt(c.req.header("Content-Length") || "0", 10);
+      if (Number.isFinite(contentLen) && contentLen > MAX_DIRECT_UPLOAD_BYTES + 1024 * 1024) {
+        return respond(
+          c,
+          Codes.ErrorInvalidParams.withDetails("Uploaded file exceeds 25MB direct upload limit")
+        );
+      }
       const form = await c.req.parseBody();
       const vault = String(form.vault ?? c.req.query("vault") ?? "");
       const path = String(form.path ?? c.req.query("path") ?? "");
       const fileField = form.file;
       if (!vault || !path || !(fileField instanceof File)) {
         return respond(c, Codes.ErrorInvalidParams.withDetails("vault, path and file are required"));
+      }
+      assertVaultAccess(c, vault);
+      if (fileField.size > MAX_DIRECT_UPLOAD_BYTES) {
+        return respond(
+          c,
+          Codes.ErrorInvalidParams.withDetails("Uploaded file exceeds 25MB direct upload limit")
+        );
       }
       const bytes = new Uint8Array(await fileField.arrayBuffer());
       const file = await new FileService(c.env, c.get("config"), getClientMeta(c)).directUpload(user.uid, {
@@ -116,7 +144,7 @@ export function createFileSettingRoutes(): Hono<{ Bindings: Env; Variables: AppV
       );
       return respond(c, Codes.SuccessCreate.withData(serializeFileDTO(file)));
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.ErrorFileUploadFailed.withDetails(String(e)));
+      return respondError(c, Codes.ErrorFileUploadFailed, e);
     }
   });
 
@@ -127,6 +155,7 @@ export function createFileSettingRoutes(): Hono<{ Bindings: Env; Variables: AppV
     const path = String(c.req.query("path") || body.path || "");
     const pathHash = String(c.req.query("pathHash") || body.pathHash || "");
     if (!vault || (!path && !pathHash)) return respond(c, Codes.ErrorInvalidParams);
+    assertVaultAccess(c, vault);
     try {
       const file = await new FileService(c.env, c.get("config"), getClientMeta(c)).delete(user.uid, {
         vault,
@@ -148,7 +177,7 @@ export function createFileSettingRoutes(): Hono<{ Bindings: Env; Variables: AppV
       );
       return respond(c, Codes.SuccessDelete.withData(serializeFileDTO(file)));
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.ErrorFileDeleteFailed.withDetails(String(e)));
+      return respondError(c, Codes.ErrorFileDeleteFailed, e);
     }
   });
 
@@ -159,6 +188,7 @@ export function createFileSettingRoutes(): Hono<{ Bindings: Env; Variables: AppV
     const path = String(body.path ?? "");
     const pathHash = String(body.pathHash ?? "");
     if (!vault || (!path && !pathHash)) return respond(c, Codes.ErrorInvalidParams);
+    assertVaultAccess(c, vault);
     try {
       const file = await new FileService(c.env, c.get("config"), getClientMeta(c)).restore(user.uid, {
         vault,
@@ -181,7 +211,7 @@ export function createFileSettingRoutes(): Hono<{ Bindings: Env; Variables: AppV
       );
       return respond(c, Codes.Success.withData(serializeFileDTO(file)));
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.Failed.withDetails(String(e)));
+      return respondError(c, Codes.Failed, e);
     }
   });
 
@@ -192,6 +222,7 @@ export function createFileSettingRoutes(): Hono<{ Bindings: Env; Variables: AppV
     const path = String(body.path ?? "");
     const oldPath = String(body.oldPath ?? "");
     if (!vault || !path || !oldPath) return respond(c, Codes.ErrorInvalidParams);
+    assertVaultAccess(c, vault);
     try {
       const { oldFile, newFile } = await new FileService(c.env, c.get("config"), getClientMeta(c)).rename(user.uid, {
         vault,
@@ -218,7 +249,7 @@ export function createFileSettingRoutes(): Hono<{ Bindings: Env; Variables: AppV
       );
       return respond(c, Codes.SuccessUpdate.withData(serializeFileDTO(newFile)));
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.ErrorFileRenameFailed.withDetails(String(e)));
+      return respondError(c, Codes.ErrorFileRenameFailed, e);
     }
   });
 
@@ -226,6 +257,7 @@ export function createFileSettingRoutes(): Hono<{ Bindings: Env; Variables: AppV
     const user = c.get("user")!;
     const vault = c.req.query("vault") || "";
     if (!vault) return respond(c, Codes.ErrorInvalidParams);
+    assertVaultAccess(c, vault);
     const { page, pageSize } = parsePageParams(c);
     try {
       const res = await new FileService(c.env, c.get("config"), getClientMeta(c)).list(
@@ -249,7 +281,7 @@ export function createFileSettingRoutes(): Hono<{ Bindings: Env; Variables: AppV
         res.pager.pageSize
       );
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.ErrorFileListFailed.withDetails(String(e)));
+      return respondError(c, Codes.ErrorFileListFailed, e);
     }
   });
 
@@ -258,6 +290,7 @@ export function createFileSettingRoutes(): Hono<{ Bindings: Env; Variables: AppV
     const body = await parseBodyOrQuery<Record<string, unknown>>(c);
     const vault = String(body.vault || c.req.query("vault") || "");
     if (!vault) return respond(c, Codes.ErrorInvalidParams);
+    assertVaultAccess(c, vault);
     try {
       await new FileService(c.env, c.get("config"), getClientMeta(c)).recycleClear(user.uid, {
         vault,
@@ -266,7 +299,7 @@ export function createFileSettingRoutes(): Hono<{ Bindings: Env; Variables: AppV
       });
       return respond(c, Codes.SuccessDelete);
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.ErrorFileDeleteFailed.withDetails(String(e)));
+      return respondError(c, Codes.ErrorFileDeleteFailed, e);
     }
   });
 
@@ -275,6 +308,7 @@ export function createFileSettingRoutes(): Hono<{ Bindings: Env; Variables: AppV
     const user = c.get("user")!;
     const vault = c.req.query("vault") || "";
     if (!vault) return respond(c, Codes.ErrorInvalidParams);
+    assertVaultAccess(c, vault);
     try {
       const s = await new SettingService(c.env, c.get("config"), getClientMeta(c)).get(user.uid, {
         vault,
@@ -283,7 +317,7 @@ export function createFileSettingRoutes(): Hono<{ Bindings: Env; Variables: AppV
       });
       return respond(c, Codes.Success.withData(serializeSettingDTO(s)));
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.ErrorSettingGetFailed.withDetails(String(e)));
+      return respondError(c, Codes.ErrorSettingGetFailed, e);
     }
   });
 
@@ -293,6 +327,7 @@ export function createFileSettingRoutes(): Hono<{ Bindings: Env; Variables: AppV
     const vault = String(body.vault ?? "");
     const path = String(body.path ?? "");
     if (!vault || !path) return respond(c, Codes.ErrorInvalidParams);
+    assertVaultAccess(c, vault);
     try {
       const { isNew, setting } = await new SettingService(c.env, c.get("config"), getClientMeta(c)).modifyOrCreate(
         user.uid,
@@ -324,7 +359,7 @@ export function createFileSettingRoutes(): Hono<{ Bindings: Env; Variables: AppV
       );
       return respond(c, (isNew ? Codes.SuccessCreate : Codes.SuccessUpdate).withData(serializeSettingDTO(setting)));
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.ErrorSettingModifyOrCreateFailed.withDetails(String(e)));
+      return respondError(c, Codes.ErrorSettingModifyOrCreateFailed, e);
     }
   });
 
@@ -334,6 +369,7 @@ export function createFileSettingRoutes(): Hono<{ Bindings: Env; Variables: AppV
     const vault = String(c.req.query("vault") || body.vault || "");
     const path = String(c.req.query("path") || body.path || "");
     if (!vault || !path) return respond(c, Codes.ErrorInvalidParams);
+    assertVaultAccess(c, vault);
     try {
       const setting = await new SettingService(c.env, c.get("config"), getClientMeta(c)).delete(user.uid, {
         vault,
@@ -354,7 +390,7 @@ export function createFileSettingRoutes(): Hono<{ Bindings: Env; Variables: AppV
       );
       return respond(c, Codes.SuccessDelete.withData(serializeSettingDTO(setting)));
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.ErrorSettingDeleteFailed.withDetails(String(e)));
+      return respondError(c, Codes.ErrorSettingDeleteFailed, e);
     }
   });
 
@@ -365,14 +401,28 @@ export function createFileSettingRoutes(): Hono<{ Bindings: Env; Variables: AppV
     const oldPath = String(body.oldPath ?? "");
     const newPath = String(body.newPath ?? "");
     if (!vault || !oldPath || !newPath) return respond(c, Codes.ErrorInvalidParams);
+    assertVaultAccess(c, vault);
     try {
-      const { newSetting } = await new SettingService(c.env, c.get("config"), getClientMeta(c)).rename(user.uid, {
+      const { oldSetting, newSetting } = await new SettingService(c.env, c.get("config"), getClientMeta(c)).rename(user.uid, {
         vault,
         oldPath,
         oldPathHash: String(body.oldPathHash ?? ""),
         newPath,
         newPathHash: String(body.newPathHash ?? ""),
       });
+      // 先广播旧路径删除，再广播新路径写入，防止其他设备残留旧配置
+      await broadcastToUserViaDO(
+        c.env,
+        user.uid,
+        Codes.Success.withData({
+          path: oldSetting.path,
+          pathHash: oldSetting.pathHash,
+          ctime: oldSetting.ctime,
+          mtime: oldSetting.mtime,
+          lastTime: oldSetting.lastTime,
+        }).withVault(vault),
+        WSSendAction.SettingSyncDelete
+      );
       await broadcastToUserViaDO(
         c.env,
         user.uid,
@@ -390,7 +440,7 @@ export function createFileSettingRoutes(): Hono<{ Bindings: Env; Variables: AppV
       );
       return respond(c, Codes.SuccessUpdate.withData(serializeSettingDTO(newSetting)));
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.Failed.withDetails(String(e)));
+      return respondError(c, Codes.Failed, e);
     }
   });
 
@@ -398,6 +448,7 @@ export function createFileSettingRoutes(): Hono<{ Bindings: Env; Variables: AppV
     const user = c.get("user")!;
     const vault = c.req.query("vault") || "";
     if (!vault) return respond(c, Codes.ErrorInvalidParams);
+    assertVaultAccess(c, vault);
     const { page, pageSize } = parsePageParams(c);
     try {
       const res = await new SettingService(c.env, c.get("config"), getClientMeta(c)).list(
@@ -415,7 +466,7 @@ export function createFileSettingRoutes(): Hono<{ Bindings: Env; Variables: AppV
         res.pager.pageSize
       );
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.ErrorSettingListFailed.withDetails(String(e)));
+      return respondError(c, Codes.ErrorSettingListFailed, e);
     }
   });
 

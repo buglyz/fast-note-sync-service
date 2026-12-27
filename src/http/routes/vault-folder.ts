@@ -1,16 +1,18 @@
 import { Hono } from "hono";
 import type { Env } from "../../types/env";
-import { Codes, isAppCode } from "../../lib/code";
+import { Codes } from "../../lib/code";
 import { VaultService } from "../../services/vault-service";
 import { FolderService } from "../../services/folder-service";
 import { NoteService } from "../../services/note-service";
 import { FileService } from "../../services/file-service";
 import { serializeFileDTO, serializeFolderDTO } from "../../services/types";
 import {
+  assertVaultAccess,
   getClientMeta,
   parseBodyOrQuery,
   parsePageParams,
   respond,
+  respondError,
   respondList,
   toNum,
   type AppVariables,
@@ -34,11 +36,17 @@ export function createVaultFolderRoutes(): Hono<{ Bindings: Env; Variables: AppV
     const vault = String(body.vault ?? "");
     const id = toNum(body.id, 0);
     if (!vault) return respond(c, Codes.ErrorInvalidParams);
+    assertVaultAccess(c, vault);
     try {
-      const data = await new VaultService(c.env).createOrUpdate(user.uid, { id, vault });
+      const vaultSvc = new VaultService(c.env);
+      if (id > 0 && c.get("vaults")) {
+        const existing = await vaultSvc.getById(user.uid, id);
+        if (existing) assertVaultAccess(c, existing.vault);
+      }
+      const data = await vaultSvc.createOrUpdate(user.uid, { id, vault });
       return respond(c, (id > 0 ? Codes.SuccessUpdate : Codes.SuccessCreate).withData(data));
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.Failed.withDetails(String(e)));
+      return respondError(c, Codes.Failed, e);
     }
   });
 
@@ -48,10 +56,15 @@ export function createVaultFolderRoutes(): Hono<{ Bindings: Env; Variables: AppV
     const id = toNum(body.id, 0);
     if (id <= 0) return respond(c, Codes.ErrorInvalidParams);
     try {
-      await new VaultService(c.env).delete(user.uid, id);
+      const vaultSvc = new VaultService(c.env);
+      if (c.get("vaults")) {
+        const existing = await vaultSvc.getById(user.uid, id);
+        if (existing) assertVaultAccess(c, existing.vault);
+      }
+      await vaultSvc.delete(user.uid, id);
       return respond(c, Codes.SuccessDelete);
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.Failed.withDetails(String(e)));
+      return respondError(c, Codes.Failed, e);
     }
   });
 
@@ -61,10 +74,15 @@ export function createVaultFolderRoutes(): Hono<{ Bindings: Env; Variables: AppV
     const id = toNum(body.id ?? c.req.query("id"), 0);
     if (id <= 0) return respond(c, Codes.ErrorInvalidParams);
     try {
-      const count = await new VaultService(c.env).rebuildFtsIndex(user.uid, id);
+      const vaultSvc = new VaultService(c.env);
+      if (c.get("vaults")) {
+        const existing = await vaultSvc.getById(user.uid, id);
+        if (existing) assertVaultAccess(c, existing.vault);
+      }
+      const count = await vaultSvc.rebuildFtsIndex(user.uid, id);
       return respond(c, Codes.Success.withData({ indexed: count }));
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.Failed.withDetails(String(e)));
+      return respondError(c, Codes.Failed, e);
     }
   });
 
@@ -78,10 +96,15 @@ export function createVaultFolderRoutes(): Hono<{ Bindings: Env; Variables: AppV
       return respond(c, Codes.ErrorInvalidParams);
     }
     try {
-      await new VaultService(c.env).forceDeleteItem(user.uid, vaultId, type, id);
+      const vaultSvc = new VaultService(c.env);
+      if (c.get("vaults")) {
+        const existing = await vaultSvc.getById(user.uid, vaultId);
+        if (existing) assertVaultAccess(c, existing.vault);
+      }
+      await vaultSvc.forceDeleteItem(user.uid, vaultId, type, id);
       return respond(c, Codes.SuccessDelete);
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.Failed.withDetails(String(e)));
+      return respondError(c, Codes.Failed, e);
     }
   });
 
@@ -90,6 +113,7 @@ export function createVaultFolderRoutes(): Hono<{ Bindings: Env; Variables: AppV
     const user = c.get("user")!;
     const vault = c.req.query("vault") || "";
     if (!vault) return respond(c, Codes.ErrorInvalidParams);
+    assertVaultAccess(c, vault);
     try {
       const folder = await new FolderService(c.env, getClientMeta(c)).get(user.uid, {
         vault,
@@ -98,7 +122,7 @@ export function createVaultFolderRoutes(): Hono<{ Bindings: Env; Variables: AppV
       });
       return respond(c, Codes.Success.withData(serializeFolderDTO(folder)));
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.ErrorFolderGetFailed.withDetails(String(e)));
+      return respondError(c, Codes.ErrorFolderGetFailed, e);
     }
   });
 
@@ -108,6 +132,7 @@ export function createVaultFolderRoutes(): Hono<{ Bindings: Env; Variables: AppV
     const vault = String(body.vault ?? "");
     const path = String(body.path ?? "");
     if (!vault || !path) return respond(c, Codes.ErrorInvalidParams);
+    assertVaultAccess(c, vault);
     try {
       const folder = await new FolderService(c.env, getClientMeta(c)).updateOrCreate(user.uid, {
         vault,
@@ -116,7 +141,7 @@ export function createVaultFolderRoutes(): Hono<{ Bindings: Env; Variables: AppV
       });
       return respond(c, Codes.SuccessCreate.withData(serializeFolderDTO(folder)));
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.ErrorFolderModifyOrCreateFailed.withDetails(String(e)));
+      return respondError(c, Codes.ErrorFolderModifyOrCreateFailed, e);
     }
   });
 
@@ -127,6 +152,7 @@ export function createVaultFolderRoutes(): Hono<{ Bindings: Env; Variables: AppV
     const path = String(body.path ?? "");
     const pathHash = String(body.pathHash ?? "");
     if (!vault || (!path && !pathHash)) return respond(c, Codes.ErrorInvalidParams);
+    assertVaultAccess(c, vault);
     try {
       const folder = await new FolderService(c.env, getClientMeta(c)).delete(user.uid, {
         vault,
@@ -135,7 +161,7 @@ export function createVaultFolderRoutes(): Hono<{ Bindings: Env; Variables: AppV
       });
       return respond(c, Codes.SuccessDelete.withData(serializeFolderDTO(folder)));
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.ErrorFolderDeleteFailed.withDetails(String(e)));
+      return respondError(c, Codes.ErrorFolderDeleteFailed, e);
     }
   });
 
@@ -143,6 +169,7 @@ export function createVaultFolderRoutes(): Hono<{ Bindings: Env; Variables: AppV
     const user = c.get("user")!;
     const vault = c.req.query("vault") || "";
     if (!vault) return respond(c, Codes.ErrorInvalidParams);
+    assertVaultAccess(c, vault);
     try {
       const list = await new FolderService(c.env, getClientMeta(c)).list(user.uid, {
         vault,
@@ -151,7 +178,7 @@ export function createVaultFolderRoutes(): Hono<{ Bindings: Env; Variables: AppV
       });
       return respond(c, Codes.Success.withData(list.map(serializeFolderDTO)));
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.ErrorFolderListFailed.withDetails(String(e)));
+      return respondError(c, Codes.ErrorFolderListFailed, e);
     }
   });
 
@@ -159,6 +186,7 @@ export function createVaultFolderRoutes(): Hono<{ Bindings: Env; Variables: AppV
     const user = c.get("user")!;
     const vault = c.req.query("vault") || "";
     if (!vault) return respond(c, Codes.ErrorInvalidParams);
+    assertVaultAccess(c, vault);
     const { page, pageSize } = parsePageParams(c);
     try {
       const res = await new NoteService(c.env, c.get("config"), getClientMeta(c)).listByFolder(
@@ -175,7 +203,7 @@ export function createVaultFolderRoutes(): Hono<{ Bindings: Env; Variables: AppV
       );
       return respondList(c, Codes.Success, res.list, res.pager.totalRows, res.pager.page, res.pager.pageSize);
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.ErrorNoteListFailed.withDetails(String(e)));
+      return respondError(c, Codes.ErrorNoteListFailed, e);
     }
   });
 
@@ -183,6 +211,7 @@ export function createVaultFolderRoutes(): Hono<{ Bindings: Env; Variables: AppV
     const user = c.get("user")!;
     const vault = c.req.query("vault") || "";
     if (!vault) return respond(c, Codes.ErrorInvalidParams);
+    assertVaultAccess(c, vault);
     const { page, pageSize } = parsePageParams(c);
     try {
       const res = await new FileService(c.env, c.get("config"), getClientMeta(c)).listByFolder(
@@ -206,7 +235,7 @@ export function createVaultFolderRoutes(): Hono<{ Bindings: Env; Variables: AppV
         res.pager.pageSize
       );
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.ErrorFileListFailed.withDetails(String(e)));
+      return respondError(c, Codes.ErrorFileListFailed, e);
     }
   });
 
@@ -215,11 +244,12 @@ export function createVaultFolderRoutes(): Hono<{ Bindings: Env; Variables: AppV
     const vault = c.req.query("vault") || "";
     const depth = toNum(c.req.query("depth"), 0);
     if (!vault) return respond(c, Codes.ErrorInvalidParams);
+    assertVaultAccess(c, vault);
     try {
       const tree = await new FolderService(c.env, getClientMeta(c)).getTree(user.uid, vault, depth);
       return respond(c, Codes.Success.withData(tree));
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.ErrorFolderListFailed.withDetails(String(e)));
+      return respondError(c, Codes.ErrorFolderListFailed, e);
     }
   });
 

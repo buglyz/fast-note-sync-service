@@ -1,7 +1,7 @@
 import type { AppConfig, Env } from "../types/env";
 import { Codes } from "../lib/code";
 import { generateUserToken } from "../lib/token";
-import { formatTimex, nowTimex, parseDurationMs } from "../lib/time";
+import { formatTimex, nowTimex, parseDurationMs, parseUtcTimeMs } from "../lib/time";
 import { normalizePager, type ListResult } from "./types";
 
 export interface AuthTokenRow {
@@ -68,6 +68,9 @@ function buildScopeString(params: {
   const f = (params.function || "*").trim();
   return `p:${p} c:${c} f:${f}`;
 }
+
+const LAST_USED_THROTTLE_MS = 60_000;
+const tokenLastUsedCache = new Map<number, number>();
 
 export class TokenService {
   constructor(
@@ -221,18 +224,20 @@ export class TokenService {
     };
   }
 
-  /** 获取生效中的 Token 并校验过期状态 */
+  /** 获取生效中的 Token 并校验所属用户未禁用/删除及过期状态 */
   async getActiveToken(uid: number, tokenId: number): Promise<AuthTokenRow | null> {
     if (tokenId <= 0) return null;
     const row = await this.env.DB.prepare(
-      "SELECT * FROM auth_token WHERE id = ? AND uid = ? AND status = 1"
+      `SELECT t.* FROM auth_token t
+       INNER JOIN user u ON u.uid = t.uid
+       WHERE t.id = ? AND t.uid = ? AND t.status = 1 AND u.is_deleted = 0`
     )
       .bind(tokenId, uid)
       .first<AuthTokenRow>();
     if (!row) return null;
     if (row.expired_at) {
-      const exp = new Date(row.expired_at.replace(" ", "T") + "Z").getTime();
-      if (!Number.isNaN(exp) && Date.now() > exp) {
+      const exp = parseUtcTimeMs(row.expired_at);
+      if (exp !== null && Date.now() > exp) {
         throw Codes.ErrorTokenExpired;
       }
     }
@@ -318,6 +323,23 @@ export class TokenService {
       .run();
   }
 
+  /** 吊销指定用户的全部生效令牌（改密、管理员封禁或重置密码时调用） */
+  async revokeAllByUser(uid: number, exceptTokenId?: number): Promise<void> {
+    if (exceptTokenId && exceptTokenId > 0) {
+      await this.env.DB.prepare(
+        "UPDATE auth_token SET status = 0, updated_at = ? WHERE uid = ? AND status = 1 AND id != ?"
+      )
+        .bind(nowTimex(), uid, exceptTokenId)
+        .run();
+      return;
+    }
+    await this.env.DB.prepare(
+      "UPDATE auth_token SET status = 0, updated_at = ? WHERE uid = ? AND status = 1"
+    )
+      .bind(nowTimex(), uid)
+      .run();
+  }
+
   async rotate(uid: number, nickname: string, tokenId: number): Promise<TokenCreateResponseDTO> {
     const existing = await this.env.DB.prepare(
       "SELECT * FROM auth_token WHERE id = ? AND uid = ? AND status = 1"
@@ -330,7 +352,8 @@ export class TokenService {
     const now = nowTimex();
     let expiryMs = 365 * 86400 * 1000;
     if (existing.expired_at) {
-      const remaining = new Date(existing.expired_at.replace(" ", "T") + "Z").getTime() - Date.now();
+      const expMs = parseUtcTimeMs(existing.expired_at);
+      const remaining = expMs !== null ? expMs - Date.now() : 0;
       if (remaining > 60_000) expiryMs = remaining;
     }
 
@@ -378,31 +401,66 @@ export class TokenService {
     statusCode: number;
   }): Promise<void> {
     try {
-      const now = nowTimex();
-      await this.env.DB.batch([
-        this.env.DB.prepare(
-          "UPDATE auth_token SET last_used_at = ? WHERE id = ? AND uid = ?"
-        ).bind(now, params.tokenId, params.uid),
-        this.env.DB.prepare(
-          `INSERT INTO auth_token_log
-            (token_id, uid, protocol, client, client_name, client_version, ip, ua, status_code, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        ).bind(
-          params.tokenId,
-          params.uid,
-          params.protocol,
-          params.client,
-          params.clientName,
-          params.clientVersion,
-          params.ip,
-          params.ua,
-          params.statusCode,
-          now
-        ),
-      ]);
+      const nowMs = Date.now();
+      const now = formatTimex(nowMs)!;
+      const prevTouch = tokenLastUsedCache.get(params.tokenId) ?? 0;
+      const shouldTouch = nowMs - prevTouch >= LAST_USED_THROTTLE_MS;
+
+      const insertLogStmt = this.env.DB.prepare(
+        `INSERT INTO auth_token_log
+          (token_id, uid, protocol, client, client_name, client_version, ip, ua, status_code, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).bind(
+        params.tokenId,
+        params.uid,
+        params.protocol,
+        params.client,
+        params.clientName,
+        params.clientVersion,
+        params.ip,
+        params.ua,
+        params.statusCode,
+        now
+      );
+
+      if (shouldTouch) {
+        if (tokenLastUsedCache.size >= 2000) {
+          tokenLastUsedCache.clear();
+        }
+        tokenLastUsedCache.set(params.tokenId, nowMs);
+        await this.env.DB.batch([
+          this.env.DB.prepare(
+            "UPDATE auth_token SET last_used_at = ? WHERE id = ? AND uid = ?"
+          ).bind(now, params.tokenId, params.uid),
+          insertLogStmt,
+        ]);
+      } else {
+        await insertLogStmt.run();
+      }
     } catch {
       // 访问日志不阻塞请求
     }
+  }
+
+  /** 分批清理过期令牌访问日志，避免 auth_token_log 无限膨胀 */
+  async cleanupExpiredLogs(retentionStr: string): Promise<number> {
+    if (!retentionStr || retentionStr === "0") return 0;
+    const ms = parseDurationMs(retentionStr, 30 * 86400 * 1000);
+    if (ms <= 0) return 0;
+    const cutoff = formatTimex(Date.now() - ms)!;
+    let total = 0;
+    for (let round = 0; round < 10; round++) {
+      const res = await this.env.DB.prepare(
+        `DELETE FROM auth_token_log
+         WHERE id IN (SELECT id FROM auth_token_log WHERE created_at < ? LIMIT 500)`
+      )
+        .bind(cutoff)
+        .run();
+      const changes = res.meta?.changes ?? 0;
+      total += changes;
+      if (changes < 500) break;
+    }
+    return total;
   }
 
   async listLogs(

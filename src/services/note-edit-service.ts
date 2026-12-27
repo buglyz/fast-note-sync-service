@@ -3,6 +3,7 @@ import { Codes } from "../lib/code";
 import { mergeFrontmatter, parseFrontmatter, reconstructContent } from "../lib/frontmatter";
 import { encodeHash32 } from "../lib/hash";
 import { generatePathVariations } from "../lib/path";
+import { assertSafeRegex } from "../lib/security";
 import { nowMilli } from "../lib/time";
 import { NoteService } from "./note-service";
 import type { ClientMeta, NoteDTO } from "./types";
@@ -127,22 +128,36 @@ export class NoteEditService {
     let newContent = note.content;
 
     if (params.regex) {
+      assertSafeRegex(params.find);
       let re: RegExp;
       try {
         re = new RegExp(params.find, params.all ? "g" : "");
       } catch {
         throw Codes.ErrorInvalidRegex;
       }
-      if (params.all) {
-        const matches = note.content.match(re);
-        matchCount = matches ? matches.length : 0;
-        newContent = note.content.replace(re, params.replace);
-      } else {
-        if (re.test(note.content)) {
-          matchCount = 1;
-          newContent = note.content.replace(re, params.replace);
-        }
-      }
+      const expandDollar = params.replace.includes("$");
+      newContent = note.content.replace(re, (...args: unknown[]) => {
+        matchCount++;
+        if (!expandDollar) return params.replace;
+        const match = String(args[0]);
+        const offset = args[args.length - 2] as number;
+        const fullStr = String(args[args.length - 1]);
+        const groups = args.slice(1, -2);
+        return params.replace.replace(
+          /\$([$&`']|\d{1,2})/g,
+          (tok, code: string) => {
+            if (code === "$") return "$";
+            if (code === "&") return match;
+            if (code === "`") return fullStr.slice(0, offset);
+            if (code === "'") return fullStr.slice(offset + match.length);
+            const idx = Number.parseInt(code, 10) - 1;
+            if (idx >= 0 && idx < groups.length) {
+              return groups[idx] === undefined ? "" : String(groups[idx]);
+            }
+            return tok;
+          }
+        );
+      });
     } else if (params.all) {
       const parts = note.content.split(params.find);
       matchCount = parts.length - 1;

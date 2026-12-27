@@ -157,9 +157,17 @@ export class ProtoReader {
   }
 
   readTag(): { fieldNumber: number; wireType: number } {
-    const tag = Number(this.readVarintBigInt());
+    const tagBig = this.readVarintBigInt();
+    if (tagBig <= 0n || tagBig > 0xffffffffn) {
+      throw new Error("ProtoReader: invalid tag");
+    }
+    const tag = Number(tagBig);
+    const fieldNumber = tag >>> 3;
+    if (fieldNumber <= 0) {
+      throw new Error("ProtoReader: invalid field number 0");
+    }
     return {
-      fieldNumber: tag >>> 3,
+      fieldNumber,
       wireType: tag & 0x7,
     };
   }
@@ -179,10 +187,11 @@ export class ProtoReader {
   }
 
   readBytes(): Uint8Array {
-    const length = Number(this.readVarintBigInt());
-    if (length < 0 || this.pos + length > this.len) {
+    const lenBig = this.readVarintBigInt();
+    if (lenBig < 0n || lenBig > BigInt(this.len - this.pos)) {
       throw new Error("ProtoReader: bytes length out of bounds");
     }
+    const length = Number(lenBig);
     const slice = this.buf.subarray(this.pos, this.pos + length);
     this.pos += length;
     return slice;
@@ -198,21 +207,27 @@ export class ProtoReader {
         this.readVarintBigInt();
         break;
       case WIRE_64BIT:
+        if (this.pos + 8 > this.len) {
+          throw new Error("ProtoReader: skip out of bounds");
+        }
         this.pos += 8;
         break;
       case WIRE_BYTES: {
-        const length = Number(this.readVarintBigInt());
-        this.pos += length;
+        const lenBig = this.readVarintBigInt();
+        if (lenBig < 0n || lenBig > BigInt(this.len - this.pos)) {
+          throw new Error("ProtoReader: skip bytes length out of bounds");
+        }
+        this.pos += Number(lenBig);
         break;
       }
       case WIRE_32BIT:
+        if (this.pos + 4 > this.len) {
+          throw new Error("ProtoReader: skip out of bounds");
+        }
         this.pos += 4;
         break;
       default:
         throw new Error(`ProtoReader: unsupported wire type ${wireType}`);
-    }
-    if (this.pos > this.len) {
-      throw new Error("ProtoReader: skip out of bounds");
     }
   }
 }

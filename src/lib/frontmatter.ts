@@ -24,27 +24,37 @@ export function parseFrontmatter(content: string): ParsedFrontmatter {
   }
 
   const rest = content.slice(startOffset);
-  const endIndex = rest.indexOf(`\n${DELIMITER}`);
-  if (endIndex === -1) {
+  // 按行严格扫描独立 "---" 闭合行，正确处理空 frontmatter（---\n---）并避免误匹配 "----" 或正文内 "---foo"
+  let cursor = 0;
+  let closeLineStart = -1;
+  let bodyStart = -1;
+
+  while (cursor <= rest.length) {
+    const nlIdx = rest.indexOf("\n", cursor);
+    const lineEnd = nlIdx === -1 ? rest.length : nlIdx;
+    const rawLine = rest.slice(cursor, lineEnd);
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+
+    if (line === DELIMITER) {
+      closeLineStart = cursor;
+      bodyStart = nlIdx === -1 ? rest.length : nlIdx + 1;
+      break;
+    }
+    if (nlIdx === -1) break;
+    cursor = nlIdx + 1;
+  }
+
+  if (closeLineStart === -1) {
     return { yamlData: null, body: content, hasFrontmatter: false };
   }
 
-  let yamlEndIndex = endIndex;
-  if (endIndex > 0 && rest[endIndex - 1] === "\r") {
-    yamlEndIndex = endIndex - 1;
+  let yamlContent = rest.slice(0, closeLineStart);
+  if (yamlContent.endsWith("\r\n")) {
+    yamlContent = yamlContent.slice(0, -2);
+  } else if (yamlContent.endsWith("\n")) {
+    yamlContent = yamlContent.slice(0, -1);
   }
-
-  const yamlContent = rest.slice(0, yamlEndIndex);
-  const delimiterEnd = endIndex + 1 + DELIMITER.length;
-  const postDelimiter = rest.slice(delimiterEnd);
-
-  let bodyOffset = 0;
-  if (postDelimiter.startsWith("\r\n")) {
-    bodyOffset = 2;
-  } else if (postDelimiter.startsWith("\n")) {
-    bodyOffset = 1;
-  }
-  const body = rest.slice(delimiterEnd + bodyOffset);
+  const body = rest.slice(bodyStart);
 
   try {
     const parsed = YAML.parse(yamlContent);

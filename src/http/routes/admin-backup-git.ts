@@ -6,17 +6,19 @@ import {
   SERVER_VERSION,
   type Env,
 } from "../../types/env";
-import { Codes, isAppCode } from "../../lib/code";
+import { Codes } from "../../lib/code";
 import { UserService } from "../../services/user-service";
 import { StorageService } from "../../services/storage-service";
 import { BackupService } from "../../services/backup-service";
 import { GitSyncService } from "../../services/git-sync-service";
 import { getSyncHubStub, notifyGitConfigChangedViaDO, syncSchedulerViaDO } from "../../ws/sync-hub-do";
 import {
+  assertVaultAccess,
   isAdminUser,
   parseBodyOrQuery,
   parsePageParams,
   respond,
+  respondError,
   respondList,
   toBool,
   toNum,
@@ -111,10 +113,12 @@ export function createAdminBackupGitRoutes(): Hono<{ Bindings: Env; Variables: A
   });
 
   router.delete("/admin/ws_client/:traceId", userAuthMiddleware, async (c) => {
+    const user = c.get("user")!;
     const traceId = c.req.param("traceId");
     const stub = getSyncHubStub(c.env);
+    const uidQuery = isAdminUser(c) ? "" : `?uid=${encodeURIComponent(String(user.uid))}`;
     const resp = await stub.fetch(
-      `https://sync-hub/internal/clients/${encodeURIComponent(traceId)}`,
+      `https://sync-hub/internal/clients/${encodeURIComponent(traceId)}${uidQuery}`,
       { method: "DELETE" }
     );
     const data = (await resp.json()) as { kicked: boolean };
@@ -136,9 +140,9 @@ export function createAdminBackupGitRoutes(): Hono<{ Bindings: Env; Variables: A
         historyKeepVersions: cfg.app.historyKeepVersions,
         historySaveDelay: cfg.app.historySaveDelay,
         adminUid: cfg.user.adminUid,
-        authTokenKey: cfg.security.authTokenKey,
+        authTokenKey: "",
         tokenExpiry: cfg.security.tokenExpiry,
-        shareTokenKey: cfg.security.shareTokenKey,
+        shareTokenKey: "",
         shareTokenExpiry: cfg.security.shareTokenExpiry,
         pullSource: cfg.app.pullSource,
         pullReleaseChannel: cfg.app.pullReleaseChannel,
@@ -178,8 +182,8 @@ export function createAdminBackupGitRoutes(): Hono<{ Bindings: Env; Variables: A
   router.post("/admin/config", userAuthMiddleware, requireWebGUIMiddleware, async (c) => {
     if (!isAdminUser(c)) return respond(c, Codes.ErrorUserIsNotAdmin);
     const body = await parseBodyOrQuery<Record<string, unknown>>(c);
-    await saveRuntimeOverrides(c.env, body);
-    return respond(c, Codes.SuccessUpdate.withData(body));
+    const saved = await saveRuntimeOverrides(c.env, body);
+    return respond(c, Codes.SuccessUpdate.withData(saved));
   });
 
   router.get("/admin/config/user_database", userAuthMiddleware, requireWebGUIMiddleware, (c) => {
@@ -292,17 +296,21 @@ export function createAdminBackupGitRoutes(): Hono<{ Bindings: Env; Variables: A
     );
   });
 
-  router.get("/admin/gc", userAuthMiddleware, requireWebGUIMiddleware, (c) => respond(c, Codes.Success));
-  router.get("/admin/restart", userAuthMiddleware, requireWebGUIMiddleware, (c) => respond(c, Codes.Success));
+  router.get("/admin/gc", userAuthMiddleware, requireWebGUIMiddleware, (c) => {
+    if (!isAdminUser(c)) return respond(c, Codes.ErrorUserIsNotAdmin);
+    return respond(c, Codes.Success);
+  });
+  router.get("/admin/restart", userAuthMiddleware, requireWebGUIMiddleware, (c) => {
+    if (!isAdminUser(c)) return respond(c, Codes.ErrorUserIsNotAdmin);
+    return respond(c, Codes.Success);
+  });
 
   // ---------- 管理员用户管理 ----------
   router.get("/admin/users/list", userAuthMiddleware, requireWebGUIMiddleware, async (c) => {
     if (!isAdminUser(c)) return respond(c, Codes.ErrorUserIsNotAdmin);
     const { page, pageSize } = parsePageParams(c);
-    const allUsers = await new UserService(c.env, c.get("config")).listAllUsers();
-    const start = (page - 1) * pageSize;
-    const paged = allUsers.slice(start, start + pageSize);
-    return respondList(c, Codes.Success, paged, allUsers.length, page, pageSize);
+    const res = await new UserService(c.env, c.get("config")).listUsers(page, pageSize);
+    return respondList(c, Codes.Success, res.list, res.pager.totalRows, res.pager.page, res.pager.pageSize);
   });
 
   router.post("/admin/users/create", userAuthMiddleware, requireWebGUIMiddleware, async (c) => {
@@ -316,7 +324,7 @@ export function createAdminBackupGitRoutes(): Hono<{ Bindings: Env; Variables: A
       });
       return respond(c, Codes.SuccessCreate.withData(u));
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.ErrorUserRegister.withDetails(String(e)));
+      return respondError(c, Codes.ErrorUserRegister, e);
     }
   });
 
@@ -333,7 +341,7 @@ export function createAdminBackupGitRoutes(): Hono<{ Bindings: Env; Variables: A
       });
       return respond(c, Codes.SuccessUpdate.withData(u));
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.ErrorUserUpdate.withDetails(String(e)));
+      return respondError(c, Codes.ErrorUserUpdate, e);
     }
   });
 
@@ -368,7 +376,7 @@ export function createAdminBackupGitRoutes(): Hono<{ Bindings: Env; Variables: A
       });
       return respond(c, Codes.Success.withData(data));
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.Failed.withDetails(String(e)));
+      return respondError(c, Codes.Failed, e);
     }
   });
 
@@ -389,7 +397,7 @@ export function createAdminBackupGitRoutes(): Hono<{ Bindings: Env; Variables: A
       });
       return respond(c, Codes.Success);
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.ErrorStorageValidateFailed.withDetails(String(e)));
+      return respondError(c, Codes.ErrorStorageValidateFailed, e);
     }
   });
 
@@ -401,7 +409,7 @@ export function createAdminBackupGitRoutes(): Hono<{ Bindings: Env; Variables: A
       await new StorageService(c.env, c.get("config")).delete(c.get("user")!.uid, id);
       return respond(c, Codes.SuccessDelete);
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.Failed.withDetails(String(e)));
+      return respondError(c, Codes.Failed, e);
     }
   });
 
@@ -413,10 +421,12 @@ export function createAdminBackupGitRoutes(): Hono<{ Bindings: Env; Variables: A
 
   router.post("/backup/config", userAuthMiddleware, requireWebGUIMiddleware, async (c) => {
     const body = await parseBodyOrQuery<Record<string, unknown>>(c);
+    const vault = String(body.vault ?? "");
+    if (vault) assertVaultAccess(c, vault);
     try {
       const data = await new BackupService(c.env, c.get("config")).updateConfig(c.get("user")!.uid, {
         id: toNum(body.id, 0),
-        vault: String(body.vault ?? ""),
+        vault,
         type: String(body.type ?? "full"),
         storageIds: String(body.storageIds ?? "[]"),
         isEnabled: toBool(body.isEnabled),
@@ -430,7 +440,7 @@ export function createAdminBackupGitRoutes(): Hono<{ Bindings: Env; Variables: A
       await syncSchedulerViaDO(c.env);
       return respond(c, Codes.Success.withData(data));
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.Failed.withDetails(String(e)));
+      return respondError(c, Codes.Failed, e);
     }
   });
 
@@ -464,7 +474,7 @@ export function createAdminBackupGitRoutes(): Hono<{ Bindings: Env; Variables: A
       await syncSchedulerViaDO(c.env);
       return respond(c, Codes.Success);
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.ErrorBackupTaskFailed.withDetails(String(e)));
+      return respondError(c, Codes.ErrorBackupTaskFailed, e);
     }
   });
 
@@ -476,10 +486,12 @@ export function createAdminBackupGitRoutes(): Hono<{ Bindings: Env; Variables: A
 
   router.post("/git-sync/config", userAuthMiddleware, requireWebGUIMiddleware, async (c) => {
     const body = await parseBodyOrQuery<Record<string, unknown>>(c);
+    const vault = String(body.vault ?? "");
+    if (vault) assertVaultAccess(c, vault);
     try {
       const data = await new GitSyncService(c.env, c.get("config")).updateConfig(c.get("user")!.uid, {
         id: toNum(body.id, 0),
-        vault: String(body.vault ?? ""),
+        vault,
         repoUrl: String(body.repoUrl ?? ""),
         username: String(body.username ?? ""),
         password: String(body.password ?? ""),
@@ -497,7 +509,7 @@ export function createAdminBackupGitRoutes(): Hono<{ Bindings: Env; Variables: A
       });
       return respond(c, Codes.Success.withData(data));
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.Failed.withDetails(String(e)));
+      return respondError(c, Codes.Failed, e);
     }
   });
 
@@ -525,7 +537,7 @@ export function createAdminBackupGitRoutes(): Hono<{ Bindings: Env; Variables: A
       });
       return respond(c, Codes.Success);
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.ErrorGitSyncValidateFailed.withDetails(String(e)));
+      return respondError(c, Codes.ErrorGitSyncValidateFailed, e);
     }
   });
 
@@ -541,7 +553,7 @@ export function createAdminBackupGitRoutes(): Hono<{ Bindings: Env; Variables: A
       await new GitSyncService(c.env, c.get("config")).execute(c.get("user")!.uid, id);
       return respond(c, Codes.Success);
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.ErrorGitSyncValidateFailed.withDetails(String(e)));
+      return respondError(c, Codes.ErrorGitSyncValidateFailed, e);
     }
   });
 

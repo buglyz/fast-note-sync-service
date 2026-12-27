@@ -2,6 +2,7 @@ import type { AppConfig, Env } from "../types/env";
 import { Codes } from "../lib/code";
 import { applyDiffPatchText, computeHistoryDiffs, makeDiffPatchText, type HistoryDiffItem } from "../lib/diff";
 import { encodeHash32, utf8ByteLength } from "../lib/hash";
+import { verifyVaultAccess } from "../lib/permission";
 import { formatTimex, nowMilli, nowTimex } from "../lib/time";
 import { VaultService } from "./vault-service";
 import { normalizePager, type ListResult, type NoteDTO } from "./types";
@@ -77,27 +78,21 @@ export class NoteHistoryService {
     };
   }
 
-  private toNoContentDTO(row: NoteHistoryRow): NoteHistoryNoContentDTO {
-    return {
-      id: row.id,
-      noteId: row.note_id,
-      vaultId: row.vault_id,
-      path: row.path,
-      clientName: row.client_name,
-      clientType: row.client_type,
-      clientVersion: row.client_version,
-      version: row.version,
-      createdAt: formatTimex(row.created_at),
-    };
-  }
-
-  async get(uid: number, id: number): Promise<NoteHistoryDTO> {
+  async get(uid: number, id: number, allowedVaults = ""): Promise<NoteHistoryDTO> {
     const row = await this.env.DB.prepare(
-      "SELECT * FROM note_history WHERE id = ? AND uid = ?"
+      `SELECT nh.*, v.vault AS vault_name
+       FROM note_history nh
+       LEFT JOIN vault v ON v.id = nh.vault_id AND v.uid = nh.uid
+       WHERE nh.id = ? AND nh.uid = ?`
     )
       .bind(id, uid)
-      .first<NoteHistoryRow>();
+      .first<NoteHistoryRow & { vault_name?: string | null }>();
     if (!row) throw Codes.ErrorHistoryNotFound;
+    if (allowedVaults && !verifyVaultAccess(allowedVaults, row.vault_name ?? "")) {
+      throw Codes.ErrorAuthTokenScopeRestricted.withDetails(
+        `Vault access restricted: ${row.vault_name ?? ""}`
+      );
+    }
     return this.toDTO(row);
   }
 
@@ -140,13 +135,37 @@ export class NoteHistoryService {
       .first<{ cnt: number }>();
 
     const rows = await this.env.DB.prepare(
-      "SELECT * FROM note_history WHERE uid = ? AND note_id = ? ORDER BY version DESC LIMIT ? OFFSET ?"
+      `SELECT id, note_id, vault_id, path, client_name, client_type, client_version, version, created_at
+       FROM note_history WHERE uid = ? AND note_id = ? ORDER BY version DESC LIMIT ? OFFSET ?`
     )
       .bind(uid, note.id, pager.pageSize, pager.offset)
-      .all<NoteHistoryRow>();
+      .all<
+        Pick<
+          NoteHistoryRow,
+          | "id"
+          | "note_id"
+          | "vault_id"
+          | "path"
+          | "client_name"
+          | "client_type"
+          | "client_version"
+          | "version"
+          | "created_at"
+        >
+      >();
 
     return {
-      list: (rows.results ?? []).map((r) => this.toNoContentDTO(r)),
+      list: (rows.results ?? []).map((r) => ({
+        id: r.id,
+        noteId: r.note_id,
+        vaultId: r.vault_id,
+        path: r.path,
+        clientName: r.client_name,
+        clientType: r.client_type,
+        clientVersion: r.client_version,
+        version: r.version,
+        createdAt: formatTimex(r.created_at),
+      })),
       pager: {
         page: pager.page,
         pageSize: pager.pageSize,
@@ -155,27 +174,57 @@ export class NoteHistoryService {
     };
   }
 
-  /** 生成并落库笔记快照历史版本，同时按 historyKeepVersions 裁剪最旧版本 */
-  async saveSnapshotIfChanged(uid: number, noteId: number): Promise<void> {
-    const note = await this.env.DB.prepare(
-      "SELECT id, vault_id, path, content, content_hash, content_last_snapshot, content_last_snapshot_hash, client_name, client_type, client_version, updated_at FROM note WHERE id = ? AND uid = ?"
-    )
-      .bind(noteId, uid)
-      .first<{
-        id: number;
-        vault_id: number;
-        path: string;
-        content: string;
-        content_hash: string;
-        content_last_snapshot: string;
-        content_last_snapshot_hash: string;
-        client_name: string;
-        client_type: string;
-        client_version: string;
-        updated_at: string | null;
-      }>();
+  /** 生成并落库笔记快照历史版本，同时按 historyKeepVersions 裁剪最旧版本（支持传入已载入笔记免重复查库） */
+  async saveSnapshotIfChanged(
+    uid: number,
+    noteId: number,
+    preloaded?: {
+      vaultId: number;
+      path: string;
+      content: string;
+      contentHash: string;
+      contentLastSnapshot: string;
+      contentLastSnapshotHash: string;
+      clientName: string;
+      clientType: string;
+      clientVersion: string;
+      updatedAt: string | null;
+      currentVersion?: number;
+    }
+  ): Promise<number | null> {
+    const note = preloaded
+      ? {
+          id: noteId,
+          vault_id: preloaded.vaultId,
+          path: preloaded.path,
+          content: preloaded.content,
+          content_hash: preloaded.contentHash,
+          content_last_snapshot: preloaded.contentLastSnapshot,
+          content_last_snapshot_hash: preloaded.contentLastSnapshotHash,
+          client_name: preloaded.clientName,
+          client_type: preloaded.clientType,
+          client_version: preloaded.clientVersion,
+          updated_at: preloaded.updatedAt,
+        }
+      : await this.env.DB.prepare(
+          "SELECT id, vault_id, path, content, content_hash, content_last_snapshot, content_last_snapshot_hash, client_name, client_type, client_version, updated_at FROM note WHERE id = ? AND uid = ?"
+        )
+          .bind(noteId, uid)
+          .first<{
+            id: number;
+            vault_id: number;
+            path: string;
+            content: string;
+            content_hash: string;
+            content_last_snapshot: string;
+            content_last_snapshot_hash: string;
+            client_name: string;
+            client_type: string;
+            client_version: string;
+            updated_at: string | null;
+          }>();
 
-    if (!note || note.content === note.content_last_snapshot) return;
+    if (!note || note.content === note.content_last_snapshot) return null;
 
     const patchText = makeDiffPatchText(note.content_last_snapshot, note.content);
     const latest = await this.env.DB.prepare(
@@ -187,7 +236,7 @@ export class NoteHistoryService {
     const nextVer = (latest?.ver ?? 0) + 1;
     const now = nowTimex();
 
-    await this.env.DB.batch([
+    const stmts: D1PreparedStatement[] = [
       this.env.DB.prepare(
         `INSERT INTO note_history
           (uid, note_id, vault_id, path, content, content_hash, diff_patch, client_name, client_type, client_version, version, created_at, updated_at)
@@ -210,28 +259,48 @@ export class NoteHistoryService {
       this.env.DB.prepare(
         "UPDATE note SET content_last_snapshot = ?, content_last_snapshot_hash = ?, version = ? WHERE id = ? AND uid = ?"
       ).bind(note.content, note.content_hash, nextVer, note.id, uid),
-    ]);
+    ];
 
     const keep = this.config.app.historyKeepVersions;
     if (keep > 0) {
-      await this.env.DB.prepare(
-        `DELETE FROM note_history
-         WHERE uid = ? AND note_id = ? AND id NOT IN (
-           SELECT id FROM note_history WHERE uid = ? AND note_id = ? ORDER BY version DESC LIMIT ?
-         )`
-      )
-        .bind(uid, note.id, uid, note.id, keep)
-        .run();
+      stmts.push(
+        this.env.DB.prepare(
+          `DELETE FROM note_history
+           WHERE uid = ? AND note_id = ? AND id NOT IN (
+             SELECT id FROM note_history WHERE uid = ? AND note_id = ? ORDER BY version DESC LIMIT ?
+           )`
+        ).bind(uid, note.id, uid, note.id, keep)
+      );
     }
+
+    await this.env.DB.batch(stmts);
+    return nextVer;
   }
 
-  async restoreFromHistory(uid: number, historyId: number): Promise<NoteDTO> {
+  async restoreFromHistory(
+    uid: number,
+    historyId: number,
+    opts?: { expectedVault?: string; allowedVaults?: string }
+  ): Promise<NoteDTO> {
     const history = await this.env.DB.prepare(
-      "SELECT * FROM note_history WHERE id = ? AND uid = ?"
+      `SELECT nh.*, v.vault AS vault_name
+       FROM note_history nh
+       LEFT JOIN vault v ON v.id = nh.vault_id AND v.uid = nh.uid
+       WHERE nh.id = ? AND nh.uid = ?`
     )
       .bind(historyId, uid)
-      .first<NoteHistoryRow>();
+      .first<NoteHistoryRow & { vault_name?: string | null }>();
     if (!history) throw Codes.ErrorHistoryNotFound;
+
+    const actualVault = history.vault_name ?? "";
+    if (opts?.allowedVaults && !verifyVaultAccess(opts.allowedVaults, actualVault)) {
+      throw Codes.ErrorAuthTokenScopeRestricted.withDetails(
+        `Vault access restricted: ${actualVault}`
+      );
+    }
+    if (opts?.expectedVault && actualVault && opts.expectedVault !== actualVault) {
+      throw Codes.ErrorHistoryNotFound;
+    }
 
     const note = await this.env.DB.prepare(
       "SELECT * FROM note WHERE id = ? AND uid = ?"
@@ -263,10 +332,10 @@ export class NoteHistoryService {
          SET content = ?, content_hash = ?, size = ?, mtime = ?, action = 'modify', rename = 0, version = version + 1, updated_timestamp = ?, updated_at = ?
          WHERE id = ? AND uid = ?`
       ).bind(restoredContent, restoredHash, size, nowMs, nowMs, now, note.id, uid),
-      this.env.DB.prepare("DELETE FROM note_fts WHERE note_id = ? AND uid = ?").bind(note.id, uid),
+      this.env.DB.prepare("DELETE FROM note_fts WHERE rowid = ?").bind(note.id),
       this.env.DB.prepare(
-        "INSERT INTO note_fts (note_id, uid, vault_id, path, content) VALUES (?, ?, ?, ?, ?)"
-      ).bind(note.id, uid, note.vault_id, note.path, restoredContent),
+        "INSERT INTO note_fts (rowid, note_id, uid, vault_id, path, content) VALUES (?, ?, ?, ?, ?, ?)"
+      ).bind(note.id, note.id, uid, note.vault_id, note.path, restoredContent),
     ]);
 
     await this.saveSnapshotIfChanged(uid, note.id);

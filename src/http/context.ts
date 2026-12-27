@@ -1,6 +1,8 @@
 import type { Context } from "hono";
 import type { AppConfig, Env } from "../types/env";
-import type { AppCode } from "../lib/code";
+import { Codes, type AppCode } from "../lib/code";
+import { verifyVaultAccess } from "../lib/permission";
+import { toSafeAppCode } from "../lib/security";
 import type { ShareEntity, UserEntity } from "../lib/token";
 import type { ClientMeta } from "../services/types";
 
@@ -25,7 +27,18 @@ export function respond(c: AppContext, codeObj: AppCode) {
   return c.json(codeObj.toRes(lang), 200);
 }
 
-/** 统一输出分页列表响应（对齐 pkg/app.ToResponseList） */
+/** 统一输出脱敏后的异常响应（release 模式屏蔽内部 SQL/R2 异常详情） */
+export function respondError(c: AppContext, fallback: AppCode, err: unknown) {
+  return respond(c, toSafeAppCode(c.get("config"), fallback, err));
+}
+
+/** 校验当前 Token 是否允许访问指定 Vault（覆盖 JSON/Form Body 与 historyId 等非 Query 场景） */
+export function assertVaultAccess(c: AppContext, vault: string): void {
+  const allowed = c.get("vaults") || "";
+  if (allowed && !verifyVaultAccess(allowed, vault)) {
+    throw Codes.ErrorAuthTokenScopeRestricted.withDetails(`Vault access restricted: ${vault}`);
+  }
+}
 export function respondList(
   c: AppContext,
   codeObj: AppCode,
@@ -68,12 +81,18 @@ export function getClientMeta(c: AppContext): ClientMeta {
 }
 
 export function getClientIP(c: AppContext): string {
-  const ip =
-    c.req.header("CF-Connecting-IP") ||
-    c.req.header("X-Real-IP") ||
-    c.req.header("X-Forwarded-For")?.split(",")[0]?.trim() ||
-    "127.0.0.1";
-  return ip === "::1" ? "127.0.0.1" : ip;
+  const cfIp = c.req.header("CF-Connecting-IP")?.trim();
+  if (cfIp) return cfIp === "::1" ? "127.0.0.1" : cfIp;
+
+  // 非 debug 模式下不轻信客户端可伪造的 X-Forwarded-For / X-Real-IP
+  if (c.get("config")?.runMode === "debug") {
+    const devIp =
+      c.req.header("X-Real-IP")?.trim() ||
+      c.req.header("X-Forwarded-For")?.split(",")[0]?.trim() ||
+      "127.0.0.1";
+    return devIp === "::1" ? "127.0.0.1" : devIp;
+  }
+  return "127.0.0.1";
 }
 
 export function parsePageParams(c: AppContext): { page: number; pageSize: number } {
@@ -89,7 +108,8 @@ export function isAdminUser(c: AppContext): boolean {
   const user = c.get("user");
   if (!user || user.uid <= 0) return false;
   const adminUid = c.get("config").user.adminUid;
-  return adminUid === 0 || user.uid === adminUid;
+  // adminUid 未显式配置（0）时仅允许首位初始化账号 uid=1 担任管理员，阻断全站任意注册提权
+  return adminUid > 0 ? user.uid === adminUid : user.uid === 1;
 }
 
 /** 兼容 Query + JSON body / form-urlencoded / multipart 参数合并解析（对齐 Gin BindAndValid） */

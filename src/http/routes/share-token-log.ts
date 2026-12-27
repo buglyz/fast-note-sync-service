@@ -1,7 +1,8 @@
 import { Hono } from "hono";
 import type { Env } from "../../types/env";
-import { Codes, isAppCode } from "../../lib/code";
+import { Codes } from "../../lib/code";
 import { getBaseName, guessContentType } from "../../lib/path";
+import { buildSafeAttachmentHeaders } from "../../lib/security";
 import { WSSendAction } from "../../lib/ws-actions";
 import { ShareService } from "../../services/share-service";
 import { NoteService } from "../../services/note-service";
@@ -11,9 +12,11 @@ import { SyncLogService } from "../../services/sync-log-service";
 import { VaultService } from "../../services/vault-service";
 import { broadcastToUserViaDO, getSyncHubStub } from "../../ws/sync-hub-do";
 import {
+  assertVaultAccess,
   parseBodyOrQuery,
   parsePageParams,
   respond,
+  respondError,
   respondList,
   toBool,
   toNum,
@@ -34,18 +37,22 @@ export function createShareTokenLogRoutes(): Hono<{ Bindings: Env; Variables: Ap
     try {
       const note = await new NoteService(c.env, c.get("config")).getById(entity.uid, noteId);
       const fileLinks: Record<string, string> = {};
-      const allowedFileIds = entity.resources.file ?? [];
+      const allowedFileIds = (entity.resources.file ?? [])
+        .map((fidStr) => Number.parseInt(fidStr, 10))
+        .filter((fid) => Number.isFinite(fid) && fid > 0);
 
-      for (const fidStr of allowedFileIds) {
-        const fid = Number.parseInt(fidStr, 10);
-        if (!fid) continue;
-        try {
-          const f = await new FileService(c.env, c.get("config")).getById(entity.uid, fid);
+      // 批量查询关联附件路径，消除 N+1 并过滤软删除附件
+      for (let i = 0; i < allowedFileIds.length; i += 80) {
+        const slice = allowedFileIds.slice(i, i + 80);
+        const rows = await c.env.DB.prepare(
+          `SELECT id, path FROM file WHERE uid = ? AND action != 'delete' AND id IN (${slice.map(() => "?").join(",")})`
+        )
+          .bind(entity.uid, ...slice)
+          .all<{ id: number; path: string }>();
+        for (const f of rows.results ?? []) {
           const url = `/api/share/file?id=${f.id}&shareToken=${encodeURIComponent(shareToken)}`;
           fileLinks[f.path] = url;
           fileLinks[getBaseName(f.path)] = url;
-        } catch {
-          // ignore deleted attachment
         }
       }
 
@@ -66,7 +73,7 @@ export function createShareTokenLogRoutes(): Hono<{ Bindings: Env; Variables: Ap
         })
       );
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.ErrorNoteNotFound);
+      return respondError(c, Codes.ErrorNoteNotFound, e);
     }
   });
 
@@ -80,10 +87,13 @@ export function createShareTokenLogRoutes(): Hono<{ Bindings: Env; Variables: Ap
       const obj = await c.env.BUCKET.get(file.savePath);
       if (!obj) return c.text("Not Found", 404);
 
-      const headers = new Headers();
-      headers.set("Content-Type", guessContentType(file.path));
-      headers.set("Cache-Control", "public, max-age=86400");
-      headers.set("ETag", `"${file.contentHash}"`);
+      const headers = buildSafeAttachmentHeaders({
+        contentType: guessContentType(file.path),
+        filePath: file.path,
+        etag: `"${file.contentHash}"`,
+        cacheControl: "private, no-store",
+        vary: "Share-Token",
+      });
       return new Response(obj.body, { status: 200, headers });
     } catch {
       return c.text("Not Found", 404);
@@ -98,6 +108,7 @@ export function createShareTokenLogRoutes(): Hono<{ Bindings: Env; Variables: Ap
     const path = String(body.path ?? "");
     const pathHash = String(body.pathHash ?? "");
     if (!vault || !path) return respond(c, Codes.ErrorInvalidParams);
+    assertVaultAccess(c, vault);
     try {
       const shareSvc = new ShareService(c.env, c.get("config"));
       const data = await shareSvc.create(user.uid, {
@@ -111,7 +122,7 @@ export function createShareTokenLogRoutes(): Hono<{ Bindings: Env; Variables: Ap
       await broadcastToUserViaDO(c.env, user.uid, Codes.Success.withData({ paths }), WSSendAction.ShareSyncRefresh);
       return respond(c, Codes.SuccessCreate.withData(data));
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.Failed.withDetails(String(e)));
+      return respondError(c, Codes.Failed, e);
     }
   });
 
@@ -121,6 +132,7 @@ export function createShareTokenLogRoutes(): Hono<{ Bindings: Env; Variables: Ap
     const path = c.req.query("path") || "";
     const pathHash = c.req.query("pathHash") || "";
     if (!vault || !path) return respond(c, Codes.ErrorInvalidParams);
+    assertVaultAccess(c, vault);
     try {
       const data = await new ShareService(c.env, c.get("config")).query(user.uid, {
         vault,
@@ -129,7 +141,7 @@ export function createShareTokenLogRoutes(): Hono<{ Bindings: Env; Variables: Ap
       });
       return respond(c, Codes.Success.withData(data));
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.ErrorShareNotFound);
+      return respondError(c, Codes.ErrorShareNotFound, e);
     }
   });
 
@@ -139,6 +151,7 @@ export function createShareTokenLogRoutes(): Hono<{ Bindings: Env; Variables: Ap
     const vault = String(body.vault ?? "");
     const path = String(body.path ?? "");
     if (!vault || !path) return respond(c, Codes.ErrorInvalidParams);
+    assertVaultAccess(c, vault);
     try {
       await new ShareService(c.env, c.get("config")).updatePassword(user.uid, {
         vault,
@@ -149,26 +162,29 @@ export function createShareTokenLogRoutes(): Hono<{ Bindings: Env; Variables: Ap
       });
       return respond(c, Codes.SuccessUpdate);
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.Failed.withDetails(String(e)));
+      return respondError(c, Codes.Failed, e);
     }
   });
 
   router.delete("/share", userAuthMiddleware, async (c) => {
     const user = c.get("user")!;
     const body = await parseBodyOrQuery<Record<string, unknown>>(c);
+    const vault = String(body.vault || c.req.query("vault") || "");
+    if (vault) assertVaultAccess(c, vault);
     try {
       const shareSvc = new ShareService(c.env, c.get("config"));
       await shareSvc.cancel(user.uid, {
-        vault: String(body.vault || c.req.query("vault") || ""),
+        vault,
         id: toNum(body.id ?? c.req.query("id"), 0),
         path: String(body.path || c.req.query("path") || ""),
         pathHash: String(body.pathHash || c.req.query("pathHash") || ""),
+        allowedVaults: c.get("vaults") || "",
       });
       const paths = await shareSvc.listSharedNotePaths(user.uid);
       await broadcastToUserViaDO(c.env, user.uid, Codes.Success.withData({ paths }), WSSendAction.ShareSyncRefresh);
       return respond(c, Codes.SuccessDelete);
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.Failed.withDetails(String(e)));
+      return respondError(c, Codes.Failed, e);
     }
   });
 
@@ -178,6 +194,7 @@ export function createShareTokenLogRoutes(): Hono<{ Bindings: Env; Variables: Ap
     const vault = String(body.vault ?? "");
     const path = String(body.path ?? "");
     if (!vault || !path) return respond(c, Codes.ErrorInvalidParams);
+    assertVaultAccess(c, vault);
     try {
       const origin = new URL(c.req.url).origin;
       const shortLink = await new ShareService(c.env, c.get("config")).createShortLink(
@@ -193,7 +210,7 @@ export function createShareTokenLogRoutes(): Hono<{ Bindings: Env; Variables: Ap
       );
       return respond(c, Codes.Success.withData({ shortLink }));
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.Failed.withDetails(String(e)));
+      return respondError(c, Codes.Failed, e);
     }
   });
 
@@ -215,6 +232,7 @@ export function createShareTokenLogRoutes(): Hono<{ Bindings: Env; Variables: Ap
   router.get("/notes/share-paths", userAuthMiddleware, async (c) => {
     const user = c.get("user")!;
     const vault = c.req.query("vault") || "";
+    if (vault) assertVaultAccess(c, vault);
     const paths = await new ShareService(c.env, c.get("config")).listSharedNotePaths(user.uid, vault);
     return respond(c, Codes.Success.withData(paths));
   });
@@ -263,7 +281,7 @@ export function createShareTokenLogRoutes(): Hono<{ Bindings: Env; Variables: Ap
       );
       return respond(c, Codes.SuccessCreate.withData(data));
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.ErrorTokenGenerate.withDetails(String(e)));
+      return respondError(c, Codes.ErrorTokenGenerate, e);
     }
   });
 
@@ -288,12 +306,17 @@ export function createShareTokenLogRoutes(): Hono<{ Bindings: Env; Variables: Ap
         .fetch("https://sync-hub/internal/token/scope", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ uid: user.uid, tokenId: id, scope: updated.scope }),
+          body: JSON.stringify({
+            uid: user.uid,
+            tokenId: id,
+            scope: updated.scope,
+            vaults: updated.vaults,
+          }),
         })
         .catch(() => {});
       return respond(c, Codes.SuccessUpdate.withData(updated));
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.Failed.withDetails(String(e)));
+      return respondError(c, Codes.Failed, e);
     }
   });
 
@@ -327,7 +350,7 @@ export function createShareTokenLogRoutes(): Hono<{ Bindings: Env; Variables: Ap
         .catch(() => {});
       return respond(c, Codes.SuccessUpdate.withData(data));
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.Failed.withDetails(String(e)));
+      return respondError(c, Codes.Failed, e);
     }
   });
 
@@ -345,6 +368,7 @@ export function createShareTokenLogRoutes(): Hono<{ Bindings: Env; Variables: Ap
     const user = c.get("user")!;
     const { page, pageSize } = parsePageParams(c);
     const vaultName = c.req.query("vault") || "";
+    if (vaultName) assertVaultAccess(c, vaultName);
     let vaultId: number | undefined;
     if (vaultName) {
       const v = await new VaultService(c.env).getByName(user.uid, vaultName);

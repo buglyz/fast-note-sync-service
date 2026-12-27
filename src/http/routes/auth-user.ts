@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import type { Env } from "../../types/env";
-import { Codes, isAppCode } from "../../lib/code";
+import { Codes } from "../../lib/code";
 import { UserService } from "../../services/user-service";
 import { TokenService } from "../../services/token-service";
 import {
@@ -8,6 +8,7 @@ import {
   getClientType,
   parseBodyOrQuery,
   respond,
+  respondError,
   toNum,
   type AppVariables,
 } from "../context";
@@ -38,7 +39,7 @@ export function createAuthUserRoutes(): Hono<{ Bindings: Env; Variables: AppVari
       );
       return respond(c, Codes.SuccessCreate.withData(user));
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.ErrorUserRegister.withDetails(String(e)));
+      return respondError(c, Codes.ErrorUserRegister, e);
     }
   });
 
@@ -63,7 +64,7 @@ export function createAuthUserRoutes(): Hono<{ Bindings: Env; Variables: AppVari
       );
       return respond(c, Codes.Success.withData(user));
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.ErrorUserLoginFailed.withDetails(String(e)));
+      return respondError(c, Codes.ErrorUserLoginFailed, e);
     }
   });
 
@@ -107,7 +108,7 @@ export function createAuthUserRoutes(): Hono<{ Bindings: Env; Variables: AppVari
       });
       return respond(c, Codes.SuccessPasswordUpdate);
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.Failed.withDetails(String(e)));
+      return respondError(c, Codes.Failed, e);
     }
   });
 

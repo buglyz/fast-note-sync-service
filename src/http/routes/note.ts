@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import type { Env } from "../../types/env";
-import { Codes, isAppCode } from "../../lib/code";
+import { Codes } from "../../lib/code";
 import { WSSendAction } from "../../lib/ws-actions";
 import { NoteService } from "../../services/note-service";
 import { NoteEditService } from "../../services/note-edit-service";
@@ -8,10 +8,12 @@ import { NoteHistoryService } from "../../services/note-history-service";
 import { serializeNoteDTO } from "../../services/types";
 import { broadcastToUserViaDO } from "../../ws/sync-hub-do";
 import {
+  assertVaultAccess,
   getClientMeta,
   parseBodyOrQuery,
   parsePageParams,
   respond,
+  respondError,
   respondList,
   toBool,
   toNum,
@@ -53,6 +55,7 @@ export function createNoteRoutes(): Hono<{ Bindings: Env; Variables: AppVariable
     const pathHash = c.req.query("pathHash") || "";
     const isRecycle = toBool(c.req.query("isRecycle"));
     if (!vault || (!path && !pathHash)) return respond(c, Codes.ErrorInvalidParams);
+    assertVaultAccess(c, vault);
     try {
       const note = await new NoteService(c.env, c.get("config"), getClientMeta(c)).get(user.uid, {
         vault,
@@ -62,7 +65,7 @@ export function createNoteRoutes(): Hono<{ Bindings: Env; Variables: AppVariable
       });
       return respond(c, Codes.Success.withData(serializeNoteDTO(note)));
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.ErrorNoteGetFailed.withDetails(String(e)));
+      return respondError(c, Codes.ErrorNoteGetFailed, e);
     }
   });
 
@@ -72,6 +75,7 @@ export function createNoteRoutes(): Hono<{ Bindings: Env; Variables: AppVariable
     const vault = String(body.vault ?? "");
     const path = String(body.path ?? "");
     if (!vault || !path) return respond(c, Codes.ErrorInvalidParams);
+    assertVaultAccess(c, vault);
     try {
       const svc = new NoteService(c.env, c.get("config"), getClientMeta(c));
       const { isNew, note } = await svc.modifyOrCreate(
@@ -92,7 +96,7 @@ export function createNoteRoutes(): Hono<{ Bindings: Env; Variables: AppVariable
       await broadcastNoteModify(c.env, user.uid, vault, out);
       return respond(c, (isNew ? Codes.SuccessCreate : Codes.SuccessUpdate).withData(out));
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.ErrorNoteModifyOrCreateFailed.withDetails(String(e)));
+      return respondError(c, Codes.ErrorNoteModifyOrCreateFailed, e);
     }
   });
 
@@ -103,6 +107,7 @@ export function createNoteRoutes(): Hono<{ Bindings: Env; Variables: AppVariable
     const path = String(c.req.query("path") || body.path || "");
     const pathHash = String(c.req.query("pathHash") || body.pathHash || "");
     if (!vault || (!path && !pathHash)) return respond(c, Codes.ErrorInvalidParams);
+    assertVaultAccess(c, vault);
     try {
       const note = await new NoteService(c.env, c.get("config"), getClientMeta(c)).delete(user.uid, {
         vault,
@@ -124,7 +129,7 @@ export function createNoteRoutes(): Hono<{ Bindings: Env; Variables: AppVariable
       );
       return respond(c, Codes.SuccessDelete.withData(serializeNoteDTO(note)));
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.ErrorNoteDeleteFailed.withDetails(String(e)));
+      return respondError(c, Codes.ErrorNoteDeleteFailed, e);
     }
   });
 
@@ -135,6 +140,7 @@ export function createNoteRoutes(): Hono<{ Bindings: Env; Variables: AppVariable
     const path = String(body.path ?? "");
     const pathHash = String(body.pathHash ?? "");
     if (!vault || (!path && !pathHash)) return respond(c, Codes.ErrorInvalidParams);
+    assertVaultAccess(c, vault);
     try {
       const note = await new NoteService(c.env, c.get("config"), getClientMeta(c)).restore(user.uid, {
         vault,
@@ -145,7 +151,7 @@ export function createNoteRoutes(): Hono<{ Bindings: Env; Variables: AppVariable
       await broadcastNoteModify(c.env, user.uid, vault, out);
       return respond(c, Codes.Success.withData(out));
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.Failed.withDetails(String(e)));
+      return respondError(c, Codes.Failed, e);
     }
   });
 
@@ -156,6 +162,7 @@ export function createNoteRoutes(): Hono<{ Bindings: Env; Variables: AppVariable
     const path = String(body.path ?? "");
     const oldPath = String(body.oldPath ?? "");
     if (!vault || !path || !oldPath) return respond(c, Codes.ErrorInvalidParams);
+    assertVaultAccess(c, vault);
     try {
       const { oldNote, newNote } = await new NoteService(c.env, c.get("config"), getClientMeta(c)).rename(user.uid, {
         vault,
@@ -182,7 +189,7 @@ export function createNoteRoutes(): Hono<{ Bindings: Env; Variables: AppVariable
       );
       return respond(c, Codes.SuccessUpdate.withData(serializeNoteDTO(newNote)));
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.ErrorNoteRenameFailed.withDetails(String(e)));
+      return respondError(c, Codes.ErrorNoteRenameFailed, e);
     }
   });
 
@@ -190,6 +197,7 @@ export function createNoteRoutes(): Hono<{ Bindings: Env; Variables: AppVariable
     const user = c.get("user")!;
     const vault = c.req.query("vault") || "";
     if (!vault) return respond(c, Codes.ErrorInvalidParams);
+    assertVaultAccess(c, vault);
     const { page, pageSize } = parsePageParams(c);
     try {
       const res = await new NoteService(c.env, c.get("config"), getClientMeta(c)).list(
@@ -209,7 +217,7 @@ export function createNoteRoutes(): Hono<{ Bindings: Env; Variables: AppVariable
       );
       return respondList(c, Codes.Success, res.list, res.pager.totalRows, res.pager.page, res.pager.pageSize);
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.ErrorNoteListFailed.withDetails(String(e)));
+      return respondError(c, Codes.ErrorNoteListFailed, e);
     }
   });
 
@@ -218,6 +226,7 @@ export function createNoteRoutes(): Hono<{ Bindings: Env; Variables: AppVariable
     const body = await parseBodyOrQuery<Record<string, unknown>>(c);
     const vault = String(body.vault || c.req.query("vault") || "");
     if (!vault) return respond(c, Codes.ErrorInvalidParams);
+    assertVaultAccess(c, vault);
     try {
       await new NoteService(c.env, c.get("config"), getClientMeta(c)).recycleClear(user.uid, {
         vault,
@@ -226,7 +235,7 @@ export function createNoteRoutes(): Hono<{ Bindings: Env; Variables: AppVariable
       });
       return respond(c, Codes.SuccessDelete);
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.ErrorNoteDeleteFailed.withDetails(String(e)));
+      return respondError(c, Codes.ErrorNoteDeleteFailed, e);
     }
   });
 
@@ -237,6 +246,7 @@ export function createNoteRoutes(): Hono<{ Bindings: Env; Variables: AppVariable
     const vault = String(body.vault ?? "");
     const path = String(body.path ?? "");
     if (!vault || !path) return respond(c, Codes.ErrorInvalidParams);
+    assertVaultAccess(c, vault);
     try {
       const note = await new NoteEditService(c.env, c.get("config"), getClientMeta(c)).patchFrontmatter(user.uid, {
         vault,
@@ -249,7 +259,7 @@ export function createNoteRoutes(): Hono<{ Bindings: Env; Variables: AppVariable
       await broadcastNoteModify(c.env, user.uid, vault, out);
       return respond(c, Codes.SuccessUpdate.withData(out));
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.ErrorNoteContentModifyFailed.withDetails(String(e)));
+      return respondError(c, Codes.ErrorNoteContentModifyFailed, e);
     }
   });
 
@@ -260,6 +270,7 @@ export function createNoteRoutes(): Hono<{ Bindings: Env; Variables: AppVariable
     const path = String(body.path ?? "");
     const content = String(body.content ?? "");
     if (!vault || !path || !content) return respond(c, Codes.ErrorInvalidParams);
+    assertVaultAccess(c, vault);
     try {
       const note = await new NoteEditService(c.env, c.get("config"), getClientMeta(c)).append(user.uid, {
         vault,
@@ -271,7 +282,7 @@ export function createNoteRoutes(): Hono<{ Bindings: Env; Variables: AppVariable
       await broadcastNoteModify(c.env, user.uid, vault, out);
       return respond(c, Codes.SuccessUpdate.withData(out));
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.ErrorNoteContentModifyFailed.withDetails(String(e)));
+      return respondError(c, Codes.ErrorNoteContentModifyFailed, e);
     }
   });
 
@@ -282,6 +293,7 @@ export function createNoteRoutes(): Hono<{ Bindings: Env; Variables: AppVariable
     const path = String(body.path ?? "");
     const content = String(body.content ?? "");
     if (!vault || !path || !content) return respond(c, Codes.ErrorInvalidParams);
+    assertVaultAccess(c, vault);
     try {
       const note = await new NoteEditService(c.env, c.get("config"), getClientMeta(c)).prepend(user.uid, {
         vault,
@@ -293,7 +305,7 @@ export function createNoteRoutes(): Hono<{ Bindings: Env; Variables: AppVariable
       await broadcastNoteModify(c.env, user.uid, vault, out);
       return respond(c, Codes.SuccessUpdate.withData(out));
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.ErrorNoteContentModifyFailed.withDetails(String(e)));
+      return respondError(c, Codes.ErrorNoteContentModifyFailed, e);
     }
   });
 
@@ -304,6 +316,7 @@ export function createNoteRoutes(): Hono<{ Bindings: Env; Variables: AppVariable
     const path = String(body.path ?? "");
     const find = String(body.find ?? "");
     if (!vault || !path || !find) return respond(c, Codes.ErrorInvalidParams);
+    assertVaultAccess(c, vault);
     try {
       const res = await new NoteEditService(c.env, c.get("config"), getClientMeta(c)).replace(user.uid, {
         vault,
@@ -321,7 +334,7 @@ export function createNoteRoutes(): Hono<{ Bindings: Env; Variables: AppVariable
       }
       return respond(c, Codes.SuccessUpdate.withData({ matchCount: res.matchCount, note: outNote }));
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.ErrorNoteContentModifyFailed.withDetails(String(e)));
+      return respondError(c, Codes.ErrorNoteContentModifyFailed, e);
     }
   });
 
@@ -331,6 +344,7 @@ export function createNoteRoutes(): Hono<{ Bindings: Env; Variables: AppVariable
     const vault = c.req.query("vault") || "";
     const path = c.req.query("path") || "";
     if (!vault || !path) return respond(c, Codes.ErrorInvalidParams);
+    assertVaultAccess(c, vault);
     try {
       const list = await new NoteEditService(c.env, c.get("config"), getClientMeta(c)).getBacklinks(user.uid, {
         vault,
@@ -339,7 +353,7 @@ export function createNoteRoutes(): Hono<{ Bindings: Env; Variables: AppVariable
       });
       return respond(c, Codes.Success.withData(list));
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.Failed.withDetails(String(e)));
+      return respondError(c, Codes.Failed, e);
     }
   });
 
@@ -348,6 +362,7 @@ export function createNoteRoutes(): Hono<{ Bindings: Env; Variables: AppVariable
     const vault = c.req.query("vault") || "";
     const path = c.req.query("path") || "";
     if (!vault || !path) return respond(c, Codes.ErrorInvalidParams);
+    assertVaultAccess(c, vault);
     try {
       const list = await new NoteEditService(c.env, c.get("config"), getClientMeta(c)).getOutlinks(user.uid, {
         vault,
@@ -356,7 +371,7 @@ export function createNoteRoutes(): Hono<{ Bindings: Env; Variables: AppVariable
       });
       return respond(c, Codes.Success.withData(list));
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.Failed.withDetails(String(e)));
+      return respondError(c, Codes.Failed, e);
     }
   });
 
@@ -366,10 +381,14 @@ export function createNoteRoutes(): Hono<{ Bindings: Env; Variables: AppVariable
     const id = toNum(c.req.query("id"), 0);
     if (id <= 0) return respond(c, Codes.ErrorInvalidParams);
     try {
-      const detail = await new NoteHistoryService(c.env, c.get("config")).get(user.uid, id);
+      const detail = await new NoteHistoryService(c.env, c.get("config")).get(
+        user.uid,
+        id,
+        c.get("vaults") || ""
+      );
       return respond(c, Codes.Success.withData(detail));
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.ErrorHistoryNotFound);
+      return respondError(c, Codes.ErrorHistoryNotFound, e);
     }
   });
 
@@ -379,6 +398,7 @@ export function createNoteRoutes(): Hono<{ Bindings: Env; Variables: AppVariable
     const path = c.req.query("path") || "";
     const pathHash = c.req.query("pathHash") || "";
     if (!vault || (!path && !pathHash)) return respond(c, Codes.ErrorInvalidParams);
+    assertVaultAccess(c, vault);
     const { page, pageSize } = parsePageParams(c);
     try {
       const res = await new NoteHistoryService(c.env, c.get("config")).list(
@@ -389,7 +409,7 @@ export function createNoteRoutes(): Hono<{ Bindings: Env; Variables: AppVariable
       );
       return respondList(c, Codes.Success, res.list, res.pager.totalRows, res.pager.page, res.pager.pageSize);
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.ErrorHistoryNotFound);
+      return respondError(c, Codes.ErrorHistoryNotFound, e);
     }
   });
 
@@ -399,16 +419,18 @@ export function createNoteRoutes(): Hono<{ Bindings: Env; Variables: AppVariable
     const vault = String(body.vault ?? "");
     const historyId = toNum(body.historyId, 0);
     if (!vault || historyId <= 0) return respond(c, Codes.ErrorInvalidParams);
+    assertVaultAccess(c, vault);
     try {
       const restored = await new NoteHistoryService(c.env, c.get("config")).restoreFromHistory(
         user.uid,
-        historyId
+        historyId,
+        { expectedVault: vault, allowedVaults: c.get("vaults") || "" }
       );
       const out = serializeNoteDTO(restored);
       await broadcastNoteModify(c.env, user.uid, vault, out);
       return respond(c, Codes.SuccessUpdate.withData(out));
     } catch (e) {
-      return respond(c, isAppCode(e) ? e : Codes.ErrorHistoryRestoreFailed.withDetails(String(e)));
+      return respondError(c, Codes.ErrorHistoryRestoreFailed, e);
     }
   });
 

@@ -1,5 +1,6 @@
-import { Codes, isAppCode } from "../../lib/code";
+import { Codes } from "../../lib/code";
 import { verifyPermissions } from "../../lib/permission";
+import { toSafeAppCode } from "../../lib/security";
 import { nowMilli } from "../../lib/time";
 import { clampPipelineWindow } from "../../types/env";
 import { WSSendAction } from "../../lib/ws-actions";
@@ -59,9 +60,7 @@ export async function handleFolderModify(
       WSSendAction.FolderSyncModify
     );
   } catch (e) {
-    ctx.toResponse(
-      isAppCode(e) ? e : Codes.ErrorFolderModifyOrCreateFailed.withDetails(String(e))
-    );
+    ctx.toResponse(toSafeAppCode(ctx.config, Codes.ErrorFolderModifyOrCreateFailed, e));
   }
 }
 
@@ -105,7 +104,7 @@ export async function handleFolderDelete(
       WSSendAction.FolderSyncDelete
     );
   } catch (e) {
-    ctx.toResponse(isAppCode(e) ? e : Codes.ErrorFolderDeleteFailed.withDetails(String(e)));
+    ctx.toResponse(toSafeAppCode(ctx.config, Codes.ErrorFolderDeleteFailed, e));
   }
 }
 
@@ -174,7 +173,7 @@ export async function handleFolderRename(
       WSSendAction.FolderSyncRename
     );
   } catch (e) {
-    ctx.toResponse(isAppCode(e) ? e : Codes.ErrorFolderRenameFailed.withDetails(String(e)));
+    ctx.toResponse(toSafeAppCode(ctx.config, Codes.ErrorFolderRenameFailed, e));
   }
 }
 
@@ -208,8 +207,26 @@ export async function handleFolderSync(
   if (!collected) return;
 
   const uid = ctx.meta.uid;
+  const hasWrite = verifyPermissions(ctx.meta.scope, "ws", ctx.meta.clientType, "note_w");
   const vaultSvc = new VaultService(ctx.env);
-  await vaultSvc.getOrCreate(uid, vault);
+  if (hasWrite) {
+    await vaultSvc.getOrCreate(uid, vault);
+  } else {
+    const existingVault = await vaultSvc.getByName(uid, vault);
+    if (!existingVault) {
+      ctx.toResponse(
+        Codes.Success.withData({
+          lastTime: nowMilli(),
+          needModifyCount: 0,
+          needDeleteCount: 0,
+        })
+          .withVault(vault)
+          .withContext(context),
+        WSSendAction.FolderSyncEnd
+      );
+      return;
+    }
+  }
   const folderSvc = new FolderService(ctx.env, ctx.clientMeta());
 
   const cFolders = new Map<string, FolderCheckItem>();
@@ -223,13 +240,12 @@ export async function handleFolderSync(
   let needModifyCount = 0;
   let needDeleteCount = 0;
   const cDelKeys = new Set<string>();
-  const hasWrite = verifyPermissions(ctx.meta.scope, "ws", ctx.meta.clientType, "note_w");
 
-  for (const del of collected.delItems) {
-    cDelKeys.add(del.pathHash);
-    try {
-      const check = await folderSvc.get(uid, { vault, pathHash: del.pathHash });
-      if (hasWrite) {
+  if (hasWrite) {
+    for (const del of collected.delItems) {
+      cDelKeys.add(del.pathHash);
+      try {
+        await folderSvc.get(uid, { vault, pathHash: del.pathHash });
         const deleted = await folderSvc.delete(uid, { vault, path: del.path, pathHash: del.pathHash });
         ctx.broadcastResponse(
           Codes.Success.withData({
@@ -244,23 +260,21 @@ export async function handleFolderSync(
           true,
           WSSendAction.FolderSyncDelete
         );
-      } else {
-        void check;
+      } catch {
+        ctx.broadcastResponse(
+          Codes.Success.withData({
+            path: del.path,
+            pathHash: del.pathHash,
+            ctime: 0,
+            mtime: 0,
+            lastTime: 0,
+          })
+            .withVault(vault)
+            .withContext(context),
+          true,
+          WSSendAction.FolderSyncDelete
+        );
       }
-    } catch {
-      ctx.broadcastResponse(
-        Codes.Success.withData({
-          path: del.path,
-          pathHash: del.pathHash,
-          ctime: 0,
-          mtime: 0,
-          lastTime: 0,
-        })
-          .withVault(vault)
-          .withContext(context),
-        true,
-        WSSendAction.FolderSyncDelete
-      );
     }
   }
 

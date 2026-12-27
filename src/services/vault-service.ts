@@ -78,18 +78,34 @@ export class VaultService {
     if (existing) return existing;
 
     const now = nowTimex();
-    const res = await this.env.DB.prepare(
-      `INSERT INTO vault (uid, vault, note_count, note_size, file_count, file_size, is_deleted, created_at, updated_at)
-       VALUES (?, ?, 0, 0, 0, 0, 0, ?, ?)`
-    )
-      .bind(uid, name, now, now)
-      .run();
+    try {
+      const res = await this.env.DB.prepare(
+        `INSERT INTO vault (uid, vault, note_count, note_size, file_count, file_size, is_deleted, created_at, updated_at)
+         VALUES (?, ?, 0, 0, 0, 0, 0, ?, ?)`
+      )
+        .bind(uid, name, now, now)
+        .run();
 
-    const id = Number(res.meta?.last_row_id ?? 0);
-    const created = await this.env.DB.prepare("SELECT * FROM vault WHERE id = ?")
-      .bind(id)
-      .first<VaultRow>();
-    return this.toDTO(created!);
+      const id = Number(res.meta?.last_row_id ?? 0);
+      return {
+        id,
+        vault: name,
+        noteCount: 0,
+        noteSize: 0,
+        fileCount: 0,
+        fileSize: 0,
+        size: 0,
+        createdAt: now,
+        updatedAt: now,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/UNIQUE/i.test(msg)) {
+        const raced = await this.getByName(uid, name);
+        if (raced) return raced;
+      }
+      throw err;
+    }
   }
 
   async createOrUpdate(uid: number, params: { id?: number; vault: string }): Promise<VaultDTO> {
@@ -124,18 +140,21 @@ export class VaultService {
     const existing = await this.getById(uid, id);
     if (!existing) throw Codes.ErrorVaultNotFound;
 
-    // 清理关联的 R2 文件对象
+    // 批量清理关联的 R2 文件对象（每次最多 500 个，消除逐条 delete 子请求放大）
     const files = await this.env.DB.prepare(
-      "SELECT save_path FROM file WHERE uid = ? AND vault_id = ? AND save_path != ''"
+      "SELECT DISTINCT save_path FROM file WHERE uid = ? AND vault_id = ? AND save_path != ''"
     )
       .bind(uid, id)
       .all<{ save_path: string }>();
-    for (const f of files.results ?? []) {
-      await this.env.BUCKET.delete(f.save_path).catch(() => {});
+    const r2Keys = (files.results ?? []).map((f) => f.save_path).filter(Boolean);
+    for (let i = 0; i < r2Keys.length; i += 500) {
+      await this.env.BUCKET.delete(r2Keys.slice(i, i + 500)).catch(() => {});
     }
 
     await this.env.DB.batch([
-      this.env.DB.prepare("DELETE FROM note_fts WHERE uid = ? AND vault_id = ?").bind(uid, id),
+      this.env.DB.prepare(
+        "DELETE FROM note_fts WHERE rowid IN (SELECT id FROM note WHERE uid = ? AND vault_id = ?)"
+      ).bind(uid, id),
       this.env.DB.prepare("DELETE FROM note_link WHERE uid = ? AND vault_id = ?").bind(uid, id),
       this.env.DB.prepare("DELETE FROM note_history WHERE uid = ? AND vault_id = ?").bind(uid, id),
       this.env.DB.prepare("DELETE FROM note WHERE uid = ? AND vault_id = ?").bind(uid, id),
@@ -148,6 +167,40 @@ export class VaultService {
         uid
       ),
     ]);
+  }
+
+  /** 增量更新笔记库笔记计数与体积，消除单篇写入触发全表 COUNT/SUM */
+  async adjustNoteStats(
+    uid: number,
+    vaultId: number,
+    countDelta: number,
+    sizeDelta: number
+  ): Promise<void> {
+    if (countDelta === 0 && sizeDelta === 0) return;
+    await this.env.DB.prepare(
+      `UPDATE vault
+       SET note_count = MAX(0, note_count + ?), note_size = MAX(0, note_size + ?), updated_at = ?
+       WHERE id = ? AND uid = ?`
+    )
+      .bind(countDelta, sizeDelta, nowTimex(), vaultId, uid)
+      .run();
+  }
+
+  /** 增量更新笔记库附件计数与体积 */
+  async adjustFileStats(
+    uid: number,
+    vaultId: number,
+    countDelta: number,
+    sizeDelta: number
+  ): Promise<void> {
+    if (countDelta === 0 && sizeDelta === 0) return;
+    await this.env.DB.prepare(
+      `UPDATE vault
+       SET file_count = MAX(0, file_count + ?), file_size = MAX(0, file_size + ?), updated_at = ?
+       WHERE id = ? AND uid = ?`
+    )
+      .bind(countDelta, sizeDelta, nowTimex(), vaultId, uid)
+      .run();
   }
 
   async refreshNoteStats(uid: number, vaultId: number): Promise<void> {
@@ -176,12 +229,14 @@ export class VaultService {
       .run();
   }
 
-  /** 重建 FTS5 全文搜索索引 */
+  /** 重建 FTS5 全文搜索索引（严格对齐 rowid = note.id） */
   async rebuildFtsIndex(uid: number, vaultId: number): Promise<number> {
     const existing = await this.getById(uid, vaultId);
     if (!existing) throw Codes.ErrorVaultNotFound;
 
-    await this.env.DB.prepare("DELETE FROM note_fts WHERE uid = ? AND vault_id = ?")
+    await this.env.DB.prepare(
+      "DELETE FROM note_fts WHERE rowid IN (SELECT id FROM note WHERE uid = ? AND vault_id = ?)"
+    )
       .bind(uid, vaultId)
       .run();
 
@@ -198,8 +253,8 @@ export class VaultService {
       await this.env.DB.batch(
         slice.map((n) =>
           this.env.DB.prepare(
-            "INSERT INTO note_fts (note_id, uid, vault_id, path, content) VALUES (?, ?, ?, ?, ?)"
-          ).bind(n.id, uid, vaultId, n.path, n.content)
+            "INSERT INTO note_fts (rowid, note_id, uid, vault_id, path, content) VALUES (?, ?, ?, ?, ?, ?)"
+          ).bind(n.id, n.id, uid, vaultId, n.path, n.content)
         )
       );
     }
@@ -213,7 +268,7 @@ export class VaultService {
 
     if (type === "note") {
       await this.env.DB.batch([
-        this.env.DB.prepare("DELETE FROM note_fts WHERE note_id = ? AND uid = ?").bind(itemId, uid),
+        this.env.DB.prepare("DELETE FROM note_fts WHERE rowid = ?").bind(itemId),
         this.env.DB.prepare("DELETE FROM note_link WHERE source_note_id = ? AND uid = ?").bind(itemId, uid),
         this.env.DB.prepare("DELETE FROM note_history WHERE note_id = ? AND uid = ?").bind(itemId, uid),
         this.env.DB.prepare("DELETE FROM note WHERE id = ? AND vault_id = ? AND uid = ?").bind(itemId, vaultId, uid),
@@ -226,7 +281,14 @@ export class VaultService {
         .bind(itemId, vaultId, uid)
         .first<{ save_path: string }>();
       if (row?.save_path) {
-        await this.env.BUCKET.delete(row.save_path).catch(() => {});
+        const otherRef = await this.env.DB.prepare(
+          "SELECT id FROM file WHERE uid = ? AND save_path = ? AND id != ? LIMIT 1"
+        )
+          .bind(uid, row.save_path, itemId)
+          .first<{ id: number }>();
+        if (!otherRef) {
+          await this.env.BUCKET.delete(row.save_path).catch(() => {});
+        }
       }
       await this.env.DB.prepare("DELETE FROM file WHERE id = ? AND vault_id = ? AND uid = ?")
         .bind(itemId, vaultId, uid)

@@ -27,6 +27,20 @@ export function nowTimex(): string {
   return formatTimex(new Date())!;
 }
 
+/** 将 timex（"YYYY-MM-DD HH:MM:SS"）或 ISO-8601 字符串严格按 UTC 解析为毫秒时间戳 */
+export function parseUtcTimeMs(raw: string | null | undefined): number | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.startsWith("0000-") || trimmed.startsWith("0001-")) {
+    return null;
+  }
+  const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(trimmed)
+    ? `${trimmed.replace(" ", "T")}Z`
+    : trimmed;
+  const ms = Date.parse(normalized);
+  return Number.isFinite(ms) ? ms : null;
+}
+
 /** 解析时长字符串（支持 "90d", "24h", "30m", "10s", "500ms"），返回毫秒数 */
 export function parseDurationMs(raw: string | undefined, defaultMs: number): number {
   if (!raw || raw === "0") return defaultMs;
