@@ -1,36 +1,17 @@
 import type { AppConfig, Env } from "../types/env";
 import { Codes } from "../lib/code";
 import { checkPasswordHash, generatePasswordHash } from "../lib/password";
-import { formatTimex, nowTimex } from "../lib/time";
+import { nowTimex } from "../lib/time";
 import { kickUserViaDO } from "../ws/sync-hub-do";
 import { TokenService } from "./token-service";
 import { normalizePager, type ListResult, type UserDTO } from "./types";
-
-interface UserRow {
-  uid: number;
-  email: string;
-  username: string;
-  password: string;
-  salt: string;
-  token: string;
-  avatar: string;
-  is_deleted: number;
-  updated_at: string | null;
-  created_at: string | null;
-  deleted_at: string | null;
-}
-
-const USERNAME_RE = /^[A-Za-z0-9_]{3,15}$/;
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-const MAX_PASSWORD_LENGTH = 128;
-
-function isValidEmail(email: string): boolean {
-  return email.length > 0 && email.length <= 254 && EMAIL_RE.test(email);
-}
-
-function isValidPassword(password: string): boolean {
-  return password.length >= 6 && password.length <= MAX_PASSWORD_LENGTH;
-}
+import {
+  insertActiveUser,
+  isValidEmail,
+  isValidPassword,
+  toUserDTO,
+  type UserRow,
+} from "./user-validation";
 
 export class UserService {
   private readonly tokenSvc: TokenService;
@@ -40,20 +21,6 @@ export class UserService {
     private readonly config: AppConfig
   ) {
     this.tokenSvc = new TokenService(env, config);
-  }
-
-  private toDTO(row: UserRow, token = "", tokenId = 0): UserDTO {
-    return {
-      uid: row.uid,
-      email: row.email,
-      username: row.username,
-      token,
-      tokenId,
-      avatar: row.avatar,
-      isDeleted: row.is_deleted === 1,
-      updatedAt: formatTimex(row.updated_at),
-      createdAt: formatTimex(row.created_at),
-    };
   }
 
   isRegisterEnabled(): boolean {
@@ -70,65 +37,19 @@ export class UserService {
     if (!this.config.user.registerIsEnable) {
       throw Codes.ErrorUserRegisterIsDisable;
     }
-    if (!USERNAME_RE.test(params.username)) {
-      throw Codes.ErrorUserUsernameNotValid;
-    }
-    const emailLower = params.email.trim().toLowerCase();
-    if (!isValidEmail(emailLower)) {
-      throw Codes.ErrorInvalidParams.withDetails("Invalid email address");
-    }
-    if (!params.password || !isValidPassword(params.password)) {
-      throw Codes.ErrorPasswordNotValid;
-    }
     if (params.password !== params.confirmPassword) {
       throw Codes.ErrorUserPasswordNotMatch;
     }
 
-    const byEmail = await this.env.DB.prepare(
-      "SELECT uid FROM user WHERE LOWER(email) = ? AND is_deleted = 0"
-    )
-      .bind(emailLower)
-      .first<{ uid: number }>();
-    if (byEmail) throw Codes.ErrorUserEmailAlreadyExists;
-
-    const byName = await this.env.DB.prepare(
-      "SELECT uid FROM user WHERE username = ? AND is_deleted = 0"
-    )
-      .bind(params.username)
-      .first<{ uid: number }>();
-    if (byName) throw Codes.ErrorUserAlreadyExists;
-
-    const passwordHash = await generatePasswordHash(params.password);
-    const now = nowTimex();
-    let res: D1Result;
-    try {
-      res = await this.env.DB.prepare(
-        `INSERT INTO user (email, username, password, salt, token, avatar, is_deleted, created_at, updated_at)
-         VALUES (?, ?, ?, '', '', '', 0, ?, ?)`
-      )
-        .bind(emailLower, params.username, passwordHash, now, now)
-        .run();
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (/UNIQUE/i.test(msg)) {
-        throw /email/i.test(msg) ? Codes.ErrorUserEmailAlreadyExists : Codes.ErrorUserAlreadyExists;
-      }
-      throw err;
-    }
-
-    const uid = Number(res.meta?.last_row_id ?? 0);
+    const row = await insertActiveUser(this.env.DB, params);
     const { token, tokenId } = await this.tokenSvc.issueLoginToken({
-      uid,
-      nickname: params.username,
+      uid: row.uid,
+      nickname: row.username,
       clientType: reqMeta.clientType || "webgui",
       ip: reqMeta.ip,
       userAgent: reqMeta.userAgent,
     });
-
-    const row = await this.env.DB.prepare("SELECT * FROM user WHERE uid = ?")
-      .bind(uid)
-      .first<UserRow>();
-    return this.toDTO(row!, token, tokenId);
+    return toUserDTO(row, token, tokenId);
   }
 
   async login(
@@ -159,7 +80,7 @@ export class UserService {
       rotateTokenId: params.tokenId,
     });
 
-    return this.toDTO(row, token, tokenId);
+    return toUserDTO(row, token, tokenId);
   }
 
   async getInfo(uid: number): Promise<UserDTO | null> {
@@ -169,7 +90,7 @@ export class UserService {
       .bind(uid)
       .first<UserRow>();
     if (!row) return null;
-    return this.toDTO(row);
+    return toUserDTO(row);
   }
 
   async changePassword(
@@ -206,7 +127,7 @@ export class UserService {
 
   async listAllUsers(): Promise<UserDTO[]> {
     const rows = await this.env.DB.prepare("SELECT * FROM user ORDER BY uid ASC").all<UserRow>();
-    return (rows.results ?? []).map((r) => this.toDTO(r));
+    return (rows.results ?? []).map((r) => toUserDTO(r));
   }
 
   async listUsers(page?: number, pageSize?: number): Promise<ListResult<UserDTO>> {
@@ -218,7 +139,7 @@ export class UserService {
         .all<UserRow>(),
     ]);
     return {
-      list: (rows.results ?? []).map((r) => this.toDTO(r)),
+      list: (rows.results ?? []).map((r) => toUserDTO(r)),
       pager: {
         page: pager.page,
         pageSize: pager.pageSize,
@@ -232,52 +153,8 @@ export class UserService {
     username: string;
     password: string;
   }): Promise<UserDTO> {
-    if (!USERNAME_RE.test(params.username)) {
-      throw Codes.ErrorUserUsernameNotValid;
-    }
-    const emailLower = params.email.trim().toLowerCase();
-    if (!isValidEmail(emailLower)) {
-      throw Codes.ErrorInvalidParams.withDetails("Invalid email address");
-    }
-    if (!params.password || !isValidPassword(params.password)) {
-      throw Codes.ErrorPasswordNotValid;
-    }
-    const dupEmail = await this.env.DB.prepare(
-      "SELECT uid FROM user WHERE LOWER(email) = ? AND is_deleted = 0"
-    )
-      .bind(emailLower)
-      .first<{ uid: number }>();
-    if (dupEmail) throw Codes.ErrorUserEmailAlreadyExists;
-
-    const dupName = await this.env.DB.prepare(
-      "SELECT uid FROM user WHERE username = ? AND is_deleted = 0"
-    )
-      .bind(params.username)
-      .first<{ uid: number }>();
-    if (dupName) throw Codes.ErrorUserAlreadyExists;
-
-    const hash = await generatePasswordHash(params.password);
-    const now = nowTimex();
-    let res: D1Result;
-    try {
-      res = await this.env.DB.prepare(
-        `INSERT INTO user (email, username, password, salt, token, avatar, is_deleted, created_at, updated_at)
-         VALUES (?, ?, ?, '', '', '', 0, ?, ?)`
-      )
-        .bind(emailLower, params.username, hash, now, now)
-        .run();
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (/UNIQUE/i.test(msg)) {
-        throw /email/i.test(msg) ? Codes.ErrorUserEmailAlreadyExists : Codes.ErrorUserAlreadyExists;
-      }
-      throw err;
-    }
-    const uid = Number(res.meta?.last_row_id ?? 0);
-    const row = await this.env.DB.prepare("SELECT * FROM user WHERE uid = ?")
-      .bind(uid)
-      .first<UserRow>();
-    return this.toDTO(row!);
+    const row = await insertActiveUser(this.env.DB, params);
+    return toUserDTO(row);
   }
 
   async adminUpdateUser(params: {
@@ -328,6 +205,6 @@ export class UserService {
     const updated = await this.env.DB.prepare("SELECT * FROM user WHERE uid = ?")
       .bind(params.uid)
       .first<UserRow>();
-    return this.toDTO(updated!);
+    return toUserDTO(updated!);
   }
 }

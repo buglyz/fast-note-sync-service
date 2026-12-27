@@ -1,55 +1,21 @@
 import type { AppConfig, Env } from "../types/env";
 import { Codes } from "../lib/code";
-import { applyDiffPatchText, computeHistoryDiffs, makeDiffPatchText, type HistoryDiffItem } from "../lib/diff";
-import { encodeHash32, utf8ByteLength } from "../lib/hash";
+import { makeDiffPatchText } from "../lib/diff";
+import { encodeHash32 } from "../lib/hash";
 import { verifyVaultAccess } from "../lib/permission";
-import { formatTimex, nowMilli, nowTimex } from "../lib/time";
+import { formatTimex, nowTimex } from "../lib/time";
 import { VaultService } from "./vault-service";
 import { normalizePager, type ListResult, type NoteDTO } from "./types";
+import {
+  restoreNoteFromHistoryRow,
+  toNoteHistoryDTO,
+  type NoteHistoryDTO,
+  type NoteHistoryNoContentDTO,
+  type NoteHistoryRow,
+  type PreloadedSnapshotNote,
+} from "./note-history-ops";
 
-interface NoteHistoryRow {
-  id: number;
-  uid: number;
-  note_id: number;
-  vault_id: number;
-  path: string;
-  content: string;
-  content_hash: string;
-  diff_patch: string;
-  client_name: string;
-  client_type: string;
-  client_version: string;
-  version: number;
-  created_at: string | null;
-  updated_at: string | null;
-}
-
-export interface NoteHistoryDTO {
-  id: number;
-  noteId: number;
-  vaultId: number;
-  path: string;
-  diffs: HistoryDiffItem[];
-  content: string;
-  contentHash: string;
-  clientName: string;
-  clientType: string;
-  clientVersion: string;
-  version: number;
-  createdAt: string | null;
-}
-
-export interface NoteHistoryNoContentDTO {
-  id: number;
-  noteId: number;
-  vaultId: number;
-  path: string;
-  clientName: string;
-  clientType: string;
-  clientVersion: string;
-  version: number;
-  createdAt: string | null;
-}
+export type { NoteHistoryDTO, NoteHistoryNoContentDTO } from "./note-history-ops";
 
 export class NoteHistoryService {
   private readonly vaultSvc: VaultService;
@@ -59,23 +25,6 @@ export class NoteHistoryService {
     private readonly config: AppConfig
   ) {
     this.vaultSvc = new VaultService(env);
-  }
-
-  private toDTO(row: NoteHistoryRow): NoteHistoryDTO {
-    return {
-      id: row.id,
-      noteId: row.note_id,
-      vaultId: row.vault_id,
-      path: row.path,
-      diffs: computeHistoryDiffs(row.content, row.diff_patch),
-      content: row.content,
-      contentHash: row.content_hash,
-      clientName: row.client_name,
-      clientType: row.client_type,
-      clientVersion: row.client_version,
-      version: row.version,
-      createdAt: formatTimex(row.created_at),
-    };
   }
 
   async get(uid: number, id: number, allowedVaults = ""): Promise<NoteHistoryDTO> {
@@ -93,7 +42,7 @@ export class NoteHistoryService {
         `Vault access restricted: ${row.vault_name ?? ""}`
       );
     }
-    return this.toDTO(row);
+    return toNoteHistoryDTO(row);
   }
 
   async getByNoteIdAndHash(
@@ -107,7 +56,7 @@ export class NoteHistoryService {
     )
       .bind(uid, noteId, contentHash)
       .first<NoteHistoryRow>();
-    return row ? this.toDTO(row) : null;
+    return row ? toNoteHistoryDTO(row) : null;
   }
 
   async list(
@@ -178,19 +127,7 @@ export class NoteHistoryService {
   async saveSnapshotIfChanged(
     uid: number,
     noteId: number,
-    preloaded?: {
-      vaultId: number;
-      path: string;
-      content: string;
-      contentHash: string;
-      contentLastSnapshot: string;
-      contentLastSnapshotHash: string;
-      clientName: string;
-      clientType: string;
-      clientVersion: string;
-      updatedAt: string | null;
-      currentVersion?: number;
-    }
+    preloaded?: PreloadedSnapshotNote
   ): Promise<number | null> {
     const note = preloaded
       ? {
@@ -282,103 +219,14 @@ export class NoteHistoryService {
     historyId: number,
     opts?: { expectedVault?: string; allowedVaults?: string }
   ): Promise<NoteDTO> {
-    const history = await this.env.DB.prepare(
-      `SELECT nh.*, v.vault AS vault_name
-       FROM note_history nh
-       LEFT JOIN vault v ON v.id = nh.vault_id AND v.uid = nh.uid
-       WHERE nh.id = ? AND nh.uid = ?`
-    )
-      .bind(historyId, uid)
-      .first<NoteHistoryRow & { vault_name?: string | null }>();
-    if (!history) throw Codes.ErrorHistoryNotFound;
-
-    const actualVault = history.vault_name ?? "";
-    if (opts?.allowedVaults && !verifyVaultAccess(opts.allowedVaults, actualVault)) {
-      throw Codes.ErrorAuthTokenScopeRestricted.withDetails(
-        `Vault access restricted: ${actualVault}`
-      );
-    }
-    if (opts?.expectedVault && actualVault && opts.expectedVault !== actualVault) {
-      throw Codes.ErrorHistoryNotFound;
-    }
-
-    const note = await this.env.DB.prepare(
-      "SELECT * FROM note WHERE id = ? AND uid = ?"
-    )
-      .bind(history.note_id, uid)
-      .first<{
-        id: number;
-        vault_id: number;
-        path: string;
-        path_hash: string;
-        ctime: number;
-        version: number;
-        client_name: string;
-        client_type: string;
-        client_version: string;
-        created_at: string | null;
-      }>();
-    if (!note) throw Codes.ErrorNoteNotFound;
-
-    const restoredContent = applyDiffPatchText(history.content, history.diff_patch);
-    const restoredHash = encodeHash32(restoredContent);
-    const size = utf8ByteLength(restoredContent);
-    const nowMs = nowMilli();
-    const now = nowTimex();
-
-    await this.env.DB.batch([
-      this.env.DB.prepare(
-        `UPDATE note
-         SET content = ?, content_hash = ?, size = ?, mtime = ?, action = 'modify', rename = 0, version = version + 1, updated_timestamp = ?, updated_at = ?
-         WHERE id = ? AND uid = ?`
-      ).bind(restoredContent, restoredHash, size, nowMs, nowMs, now, note.id, uid),
-      this.env.DB.prepare("DELETE FROM note_fts WHERE rowid = ?").bind(note.id),
-      this.env.DB.prepare(
-        "INSERT INTO note_fts (rowid, note_id, uid, vault_id, path, content) VALUES (?, ?, ?, ?, ?, ?)"
-      ).bind(note.id, note.id, uid, note.vault_id, note.path, restoredContent),
-    ]);
-
-    await this.saveSnapshotIfChanged(uid, note.id);
-    await this.vaultSvc.refreshNoteStats(uid, note.vault_id);
-
-    const updated = await this.env.DB.prepare("SELECT * FROM note WHERE id = ? AND uid = ?")
-      .bind(note.id, uid)
-      .first<{
-        id: number;
-        action: string;
-        path: string;
-        path_hash: string;
-        content: string;
-        content_hash: string;
-        version: number;
-        ctime: number;
-        mtime: number;
-        size: number;
-        client_name: string;
-        client_type: string;
-        client_version: string;
-        updated_timestamp: number;
-        updated_at: string | null;
-        created_at: string | null;
-      }>();
-
-    return {
-      id: updated!.id,
-      action: updated!.action,
-      path: updated!.path,
-      pathHash: updated!.path_hash,
-      content: updated!.content,
-      contentHash: updated!.content_hash,
-      version: updated!.version,
-      ctime: updated!.ctime,
-      mtime: updated!.mtime,
-      size: updated!.size,
-      clientName: updated!.client_name,
-      clientType: updated!.client_type,
-      clientVersion: updated!.client_version,
-      lastTime: updated!.updated_timestamp,
-      updatedAt: formatTimex(updated!.updated_at),
-      createdAt: formatTimex(updated!.created_at),
-    };
+    return restoreNoteFromHistoryRow({
+      db: this.env.DB,
+      vaultSvc: this.vaultSvc,
+      uid,
+      historyId,
+      expectedVault: opts?.expectedVault,
+      allowedVaults: opts?.allowedVaults,
+      saveSnapshot: (u, n) => this.saveSnapshotIfChanged(u, n),
+    });
   }
 }
