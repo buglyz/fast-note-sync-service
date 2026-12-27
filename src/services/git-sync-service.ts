@@ -55,9 +55,9 @@ export interface GitSyncHistoryDTO {
 }
 
 function parseGitHubRepo(repoUrl: string): { owner: string; repo: string } | null {
-  const m = /^https?:\/\/github\.com\/([^/]+)\/([^/.]+?)(?:\.git)?\/?$/i.exec(repoUrl.trim());
+  const m = /^https?:\/\/github\.com\/([^/]+)\/([^/]+?)(?:\.git)?\/?$/i.exec(repoUrl.trim());
   if (!m) return null;
-  return { owner: m[1], repo: m[2] };
+  return { owner: m[1], repo: m[2].replace(/\.git$/i, "") };
 }
 
 function toBase64Utf8(content: string): string {
@@ -65,6 +65,24 @@ function toBase64Utf8(content: string): string {
   let bin = "";
   for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
   return btoa(bin);
+}
+
+function normalizeGitPath(raw: string): string {
+  return raw.replace(/\\/g, "/").replace(/^\/+/, "").replace(/\/+/g, "/").trim();
+}
+
+function encodeRepoPath(repoPath: string): string {
+  return repoPath.split("/").map(encodeURIComponent).join("/");
+}
+
+async function readGitHubError(res: Response): Promise<string> {
+  try {
+    const body = (await res.json()) as { message?: string };
+    if (body?.message) return `${res.status}: ${body.message}`;
+  } catch {
+    // 非 JSON 响应忽略
+  }
+  return String(res.status);
 }
 
 /**
@@ -212,7 +230,8 @@ export class GitSyncService {
     const url = `${base.endsWith(".git") ? base : `${base}.git`}/info/refs?service=git-receive-pack`;
     const headers: Record<string, string> = { "User-Agent": "fast-note-sync-cf" };
     if (params.username || params.password) {
-      headers.Authorization = `Basic ${btoa(`${params.username ?? ""}:${params.password ?? ""}`)}`;
+      const user = params.username || "x-access-token";
+      headers.Authorization = `Basic ${btoa(`${user}:${params.password ?? ""}`)}`;
     }
     const resp = await fetch(url, { headers });
     if (!resp.ok) {
@@ -245,35 +264,31 @@ export class GitSyncService {
       }
 
       const branch = cfg.branch || "main";
-      const token = cfg.password || cfg.username;
+      const token = (cfg.password || cfg.username || "").trim();
+      if (!token) {
+        throw new Error("GitHub Personal Access Token is required in password/token field");
+      }
+
       const headers = {
         Authorization: `Bearer ${token}`,
         Accept: "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
         "User-Agent": "fast-note-sync-cf",
         "Content-Type": "application/json",
       };
       const apiBase = `https://api.github.com/repos/${gh.owner}/${gh.repo}`;
 
-      // 1. 获取当前分支 HEAD commit 与 tree
-      const refRes = await fetch(`${apiBase}/git/ref/heads/${encodeURIComponent(branch)}`, { headers });
-      if (!refRes.ok) throw new Error(`Failed to fetch branch ref (${refRes.status})`);
-      const refJson = (await refRes.json()) as { object: { sha: string } };
-      const parentSha = refJson.object.sha;
-
-      const commitRes = await fetch(`${apiBase}/git/commits/${parentSha}`, { headers });
-      if (!commitRes.ok) throw new Error(`Failed to fetch head commit (${commitRes.status})`);
-      const commitJson = (await commitRes.json()) as { tree: { sha: string } };
-
-      // 2. 收集全部有效笔记与配置构造 Git Tree
+      // 1. 收集全部有效笔记与配置并规范化路径（去重、去掉前导斜杠防止 GitHub 422）
       const notes = await this.env.DB.prepare(
         "SELECT path, content FROM note WHERE uid = ? AND vault_id = ? AND action != 'delete'"
       )
         .bind(uid, cfg.vault_id)
         .all<{ path: string; content: string }>();
 
-      const treeEntries: { path: string; mode: string; type: string; content?: string; sha?: string }[] = [];
+      const entryMap = new Map<string, string>();
       for (const n of notes.results ?? []) {
-        treeEntries.push({ path: n.path, mode: "100644", type: "blob", content: n.content });
+        const cleanPath = normalizeGitPath(n.path);
+        if (cleanPath) entryMap.set(cleanPath, n.content);
       }
 
       if (cfg.include_config === 1) {
@@ -283,45 +298,167 @@ export class GitSyncService {
           .bind(uid, cfg.vault_id)
           .all<{ path: string; content: string }>();
         for (const s of settings.results ?? []) {
-          const p = s.path.startsWith(".obsidian/") ? s.path : `.obsidian/${s.path}`;
-          treeEntries.push({ path: p, mode: "100644", type: "blob", content: s.content });
+          const rawPath = s.path.startsWith(".obsidian/") ? s.path : `.obsidian/${s.path}`;
+          const cleanPath = normalizeGitPath(rawPath);
+          if (cleanPath) entryMap.set(cleanPath, s.content);
         }
       }
 
-      if (treeEntries.length === 0) {
-        treeEntries.push({ path: ".gitkeep", mode: "100644", type: "blob", content: toBase64Utf8("") });
+      const allEntries = Array.from(entryMap.entries()).map(([p, content]) => ({
+        path: p,
+        mode: "100644",
+        type: "blob",
+        content,
+      }));
+      if (allEntries.length === 0) {
+        allEntries.push({ path: ".gitkeep", mode: "100644", type: "blob", content: "" });
       }
 
-      // 3. 创建新 Tree、Commit 并更新分支 Ref
-      const treeRes = await fetch(`${apiBase}/git/trees`, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({ base_tree: commitJson.tree.sha, tree: treeEntries }),
-      });
-      if (!treeRes.ok) throw new Error(`Failed to create git tree (${treeRes.status})`);
-      const newTree = (await treeRes.json()) as { sha: string };
+      const commitTime = nowTimex();
+      const initEmptyRepo = async (): Promise<{
+        parentSha: string;
+        baseTreeSha: string;
+        remainingEntries: typeof allEntries;
+      }> => {
+        const first = allEntries[0];
+        const putRes = await fetch(`${apiBase}/contents/${encodeRepoPath(first.path)}`, {
+          method: "PUT",
+          headers,
+          body: JSON.stringify({
+            message: `chore: fast-note-sync initial commit (${commitTime})`,
+            content: toBase64Utf8(first.content),
+            branch,
+          }),
+        });
+        if (!putRes.ok) {
+          throw new Error(`Failed to initialize empty repository (${await readGitHubError(putRes)})`);
+        }
+        const putJson = (await putRes.json()) as {
+          commit: { sha: string; tree?: { sha: string } };
+        };
+        let baseTreeSha = putJson.commit.tree?.sha ?? "";
+        if (!baseTreeSha) {
+          const cRes = await fetch(`${apiBase}/git/commits/${putJson.commit.sha}`, { headers });
+          if (!cRes.ok) {
+            throw new Error(`Failed to fetch initial commit (${await readGitHubError(cRes)})`);
+          }
+          const cJson = (await cRes.json()) as { tree: { sha: string } };
+          baseTreeSha = cJson.tree.sha;
+        }
+        return {
+          parentSha: putJson.commit.sha,
+          baseTreeSha,
+          remainingEntries: allEntries.slice(1),
+        };
+      };
 
-      const newCommitRes = await fetch(`${apiBase}/git/commits`, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          message: `chore: fast-note-sync snapshot (${nowTimex()})`,
-          tree: newTree.sha,
-          parents: [parentSha],
-        }),
-      });
-      if (!newCommitRes.ok) throw new Error(`Failed to create git commit (${newCommitRes.status})`);
-      const newCommit = (await newCommitRes.json()) as { sha: string };
+      // 2. 解析目标分支状态（兼容正常分支、409 空仓库与 404 新分支）
+      let parentSha = "";
+      let baseTreeSha = "";
+      let branchExists = true;
+      let entriesToCommit = allEntries;
 
-      const updateRefRes = await fetch(`${apiBase}/git/refs/heads/${encodeURIComponent(branch)}`, {
-        method: "PATCH",
-        headers,
-        body: JSON.stringify({ sha: newCommit.sha }),
-      });
-      if (!updateRefRes.ok) throw new Error(`Failed to update git ref (${updateRefRes.status})`);
+      const refRes = await fetch(`${apiBase}/git/ref/heads/${encodeURIComponent(branch)}`, { headers });
+      if (refRes.ok) {
+        const refJson = (await refRes.json()) as { object: { sha: string } };
+        parentSha = refJson.object.sha;
+        const commitRes = await fetch(`${apiBase}/git/commits/${parentSha}`, { headers });
+        if (!commitRes.ok) {
+          throw new Error(`Failed to fetch head commit (${await readGitHubError(commitRes)})`);
+        }
+        const commitJson = (await commitRes.json()) as { tree: { sha: string } };
+        baseTreeSha = commitJson.tree.sha;
+      } else if (refRes.status === 409) {
+        // GitHub 空仓库（无任何 commit）：先用 Contents API 写入首个文件以初始化仓库与分支
+        const initialized = await initEmptyRepo();
+        parentSha = initialized.parentSha;
+        baseTreeSha = initialized.baseTreeSha;
+        entriesToCommit = initialized.remainingEntries;
+      } else if (refRes.status === 404) {
+        // 目标分支不存在：检查仓库是否为空，或基于默认分支切出目标分支
+        const repoRes = await fetch(apiBase, { headers });
+        if (!repoRes.ok) {
+          throw new Error(`Failed to fetch repository (${await readGitHubError(repoRes)})`);
+        }
+        const repoJson = (await repoRes.json()) as { default_branch?: string };
+        const defaultBranch = repoJson.default_branch || "main";
+        const defaultRefRes = await fetch(
+          `${apiBase}/git/ref/heads/${encodeURIComponent(defaultBranch)}`,
+          { headers }
+        );
+        if (defaultRefRes.status === 409 || defaultRefRes.status === 404) {
+          const initialized = await initEmptyRepo();
+          parentSha = initialized.parentSha;
+          baseTreeSha = initialized.baseTreeSha;
+          entriesToCommit = initialized.remainingEntries;
+        } else if (defaultRefRes.ok) {
+          const defaultRefJson = (await defaultRefRes.json()) as { object: { sha: string } };
+          parentSha = defaultRefJson.object.sha;
+          const commitRes = await fetch(`${apiBase}/git/commits/${parentSha}`, { headers });
+          if (!commitRes.ok) {
+            throw new Error(`Failed to fetch base commit (${await readGitHubError(commitRes)})`);
+          }
+          const commitJson = (await commitRes.json()) as { tree: { sha: string } };
+          baseTreeSha = commitJson.tree.sha;
+          branchExists = false;
+        } else {
+          throw new Error(`Failed to fetch default branch ref (${await readGitHubError(defaultRefRes)})`);
+        }
+      } else {
+        throw new Error(`Failed to fetch branch ref (${await readGitHubError(refRes)})`);
+      }
+
+      // 3. 若仍有剩余条目，使用 Git Data API 原子创建 Tree、Commit 并更新/创建分支 Ref
+      let finalCommitSha = parentSha;
+      if (entriesToCommit.length > 0) {
+        const treeRes = await fetch(`${apiBase}/git/trees`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ base_tree: baseTreeSha, tree: entriesToCommit }),
+        });
+        if (!treeRes.ok) {
+          throw new Error(`Failed to create git tree (${await readGitHubError(treeRes)})`);
+        }
+        const newTree = (await treeRes.json()) as { sha: string };
+
+        const newCommitRes = await fetch(`${apiBase}/git/commits`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            message: `chore: fast-note-sync snapshot (${commitTime})`,
+            tree: newTree.sha,
+            parents: [parentSha],
+          }),
+        });
+        if (!newCommitRes.ok) {
+          throw new Error(`Failed to create git commit (${await readGitHubError(newCommitRes)})`);
+        }
+        const newCommit = (await newCommitRes.json()) as { sha: string };
+        finalCommitSha = newCommit.sha;
+
+        if (branchExists) {
+          const updateRefRes = await fetch(`${apiBase}/git/refs/heads/${encodeURIComponent(branch)}`, {
+            method: "PATCH",
+            headers,
+            body: JSON.stringify({ sha: newCommit.sha }),
+          });
+          if (!updateRefRes.ok) {
+            throw new Error(`Failed to update git ref (${await readGitHubError(updateRefRes)})`);
+          }
+        } else {
+          const createRefRes = await fetch(`${apiBase}/git/refs`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({ ref: `refs/heads/${branch}`, sha: newCommit.sha }),
+          });
+          if (!createRefRes.ok) {
+            throw new Error(`Failed to create git branch ref (${await readGitHubError(createRefRes)})`);
+          }
+        }
+      }
 
       const endTime = nowTimex();
-      const msg = `Synced ${treeEntries.length} items (commit ${newCommit.sha.slice(0, 7)})`;
+      const msg = `Synced ${allEntries.length} items (commit ${finalCommitSha.slice(0, 7)})`;
       await this.env.DB.batch([
         this.env.DB.prepare(
           "UPDATE git_sync_config SET last_status = 2, last_sync_time = ?, last_message = ?, updated_at = ? WHERE id = ?"

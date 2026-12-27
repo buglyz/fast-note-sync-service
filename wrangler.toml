@@ -30,7 +30,8 @@ class_name = "SyncHubDO"
 tag = "v1"
 new_sqlite_classes = ["SyncHubDO"]
 
-# 定时清理与计划备份任务（可选；Workers Free 全账号限 5 个 Cron Trigger，如有空余配额可取消注释启用）
+# 自动备份与每日留存清理默认由 SyncHubDO 的 Durable Object alarm() 按需精准调度，不占用 Cron Triggers 配额。
+# 若希望额外使用 Cloudflare Cron Triggers 兜底，可取消下面注释（Workers Free 全账号限 5 个 Cron Trigger）：
 # [triggers]
 # crons = ["*/10 * * * *"]
 

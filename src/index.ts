@@ -1,5 +1,5 @@
 import { Hono } from "hono";
-import { loadRuntimeConfig, type Env } from "./types/env";
+import type { Env } from "./types/env";
 import { Codes, isAppCode } from "./lib/code";
 import { baseMiddleware } from "./http/middleware";
 import { respond, type AppVariables } from "./http/context";
@@ -11,11 +11,8 @@ import { createShareTokenLogRoutes } from "./http/routes/share-token-log";
 import { createAdminBackupGitRoutes } from "./http/routes/admin-backup-git";
 import { createMcpRoutes } from "./http/routes/mcp";
 import { createStaticRoutes } from "./http/routes/static";
-import { NoteService } from "./services/note-service";
-import { FileService } from "./services/file-service";
-import { SyncLogService } from "./services/sync-log-service";
-import { BackupService } from "./services/backup-service";
-import { getSyncHubStub, SyncHubDO } from "./ws/sync-hub-do";
+import { runScheduledMaintenance } from "./services/maintenance-service";
+import { getSyncHubStub, SyncHubDO, syncSchedulerViaDO } from "./ws/sync-hub-do";
 
 export { SyncHubDO };
 
@@ -59,24 +56,29 @@ export function createApp(): Hono<{ Bindings: Env; Variables: AppVariables }> {
 }
 
 const app = createApp();
+let schedulerBootstrapped = false;
+let schedulerBootstrapInFlight: Promise<void> | null = null;
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    // Isolate 冷启动后异步确保 SyncHubDO alarm 调度器处于就绪状态（并发去重、幂等、不阻塞当前请求）
+    if (!schedulerBootstrapped && !schedulerBootstrapInFlight && typeof ctx?.waitUntil === "function") {
+      schedulerBootstrapInFlight = syncSchedulerViaDO(env)
+        .then((ok) => {
+          if (ok) schedulerBootstrapped = true;
+        })
+        .finally(() => {
+          schedulerBootstrapInFlight = null;
+        });
+      ctx.waitUntil(schedulerBootstrapInFlight);
+    }
     return app.fetch(request, env, ctx);
   },
 
-  /** Cloudflare Cron Triggers 定时维护与计划备份任务 */
+  /** 兼容保留：若用户额外配置了 Cloudflare Cron Triggers，仍复用同一套维护与备份逻辑 */
   async scheduled(_event: ScheduledEvent, env: Env, ctx: ExecutionContext): Promise<void> {
     ctx.waitUntil(
-      (async () => {
-        const config = await loadRuntimeConfig(env);
-        await Promise.allSettled([
-          new NoteService(env, config).cleanupExpiredSoftDeletes(config.app.softDeleteRetentionTime),
-          new FileService(env, config).cleanupExpiredSoftDeletes(config.app.softDeleteRetentionTime),
-          new SyncLogService(env).cleanupExpired(config.app.syncLogRetentionTime),
-          new BackupService(env, config).runDueBackups(),
-        ]);
-      })()
+      runScheduledMaintenance(env, { runCleanup: true }).then(() => syncSchedulerViaDO(env))
     );
   },
 };

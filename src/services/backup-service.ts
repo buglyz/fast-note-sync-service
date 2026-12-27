@@ -2,6 +2,7 @@ import { zipSync } from "fflate";
 import type { AppConfig, Env } from "../types/env";
 import { Codes } from "../lib/code";
 import { uploadToRemoteStorage } from "../lib/cloud-storage";
+import { calcNextBackupRunTimex } from "../lib/cron";
 import { guessContentType } from "../lib/path";
 import { formatTimex, nowTimex } from "../lib/time";
 import { StorageService } from "./storage-service";
@@ -68,15 +69,27 @@ export interface BackupHistoryDTO {
   updatedAt: string | null;
 }
 
-function calcNextRunTime(strategy: string): string {
-  const now = Date.now();
-  const delta =
-    strategy === "weekly"
-      ? 7 * 86400 * 1000
-      : strategy === "monthly"
-        ? 30 * 86400 * 1000
-        : 86400 * 1000;
-  return formatTimex(new Date(now + delta))!;
+function calcNextRunTimeStrict(
+  strategy: string,
+  cronExpression?: string,
+  fromMs: number = Date.now()
+): string {
+  const next = calcNextBackupRunTimex(strategy, cronExpression, fromMs);
+  if (!next) {
+    throw Codes.ErrorInvalidParams.withDetails("Invalid cron expression");
+  }
+  return next;
+}
+
+function calcNextRunTimeSafe(
+  strategy: string,
+  cronExpression?: string,
+  fromMs: number = Date.now()
+): string {
+  return (
+    calcNextBackupRunTimex(strategy, cronExpression, fromMs) ??
+    calcNextBackupRunTimex("daily", undefined, fromMs)!
+  );
 }
 
 export class BackupService {
@@ -140,8 +153,11 @@ export class BackupService {
   ): Promise<BackupConfigDTO> {
     if (!params.vault) throw Codes.ErrorBackupVaultRequired;
     const vaultId = await this.vaultSvc.mustGetId(uid, params.vault);
-    const now = nowTimex();
-    const nextRun = params.isEnabled ? calcNextRunTime(params.cronStrategy) : null;
+    const nowMs = Date.now();
+    const now = formatTimex(nowMs)!;
+    const nextRun = params.isEnabled
+      ? calcNextRunTimeStrict(params.cronStrategy, params.cronExpression, nowMs)
+      : null;
 
     if (params.id && params.id > 0) {
       const existing = await this.env.DB.prepare(
@@ -273,7 +289,7 @@ export class BackupService {
   }
 
   /** 执行单个备份/镜像任务（支持 full/incremental ZIP 归档上传或 sync 单向镜像） */
-  async execute(uid: number, configId: number): Promise<void> {
+  async execute(uid: number, configId: number, nowMs: number = Date.now()): Promise<void> {
     const cfg = await this.env.DB.prepare(
       "SELECT * FROM backup_config WHERE id = ? AND uid = ?"
     )
@@ -384,11 +400,15 @@ export class BackupService {
       }
     }
 
-    const nextRun = cfg.is_enabled === 1 ? calcNextRunTime(cfg.cron_strategy) : null;
+    const finishMs = Math.max(Date.now(), nowMs);
+    const nextRun =
+      cfg.is_enabled === 1
+        ? calcNextRunTimeSafe(cfg.cron_strategy, cfg.cron_expression, finishMs)
+        : null;
     await this.env.DB.prepare(
       "UPDATE backup_config SET last_status = ?, last_message = ?, next_run_time = ?, updated_at = ? WHERE id = ?"
     )
-      .bind(overallOk ? 2 : 3, lastMsg, nextRun, nowTimex(), cfg.id)
+      .bind(overallOk ? 2 : 3, lastMsg, nextRun, formatTimex(finishMs)!, cfg.id)
       .run();
   }
 
@@ -415,18 +435,32 @@ export class BackupService {
       .run();
   }
 
-  /** Cron 定时扫描并执行已到期的计划备份任务 */
-  async runDueBackups(): Promise<number> {
-    const now = nowTimex();
+  /** 定时扫描并执行已到期的计划备份任务（供 Durable Object alarm 与 Cron 复用） */
+  async runDueBackups(nowMs: number = Date.now()): Promise<number> {
+    const now = formatTimex(nowMs)!;
     const rows = await this.env.DB.prepare(
-      "SELECT id, uid FROM backup_config WHERE is_enabled = 1 AND next_run_time IS NOT NULL AND next_run_time <= ?"
+      `SELECT id, uid, cron_strategy, cron_expression
+       FROM backup_config
+       WHERE is_enabled = 1 AND next_run_time IS NOT NULL AND next_run_time != '' AND next_run_time <= ?`
     )
       .bind(now)
-      .all<{ id: number; uid: number }>();
+      .all<{ id: number; uid: number; cron_strategy: string; cron_expression: string }>();
 
     let executed = 0;
     for (const r of rows.results ?? []) {
-      await this.execute(r.uid, r.id).catch(() => {});
+      try {
+        await this.execute(r.uid, r.id, nowMs);
+      } catch (err) {
+        // 前置校验失败（如笔记库已删除或存储配置无效）时必须推进 next_run_time，防止 alarm 陷入紧循环重试
+        const errMsg = err instanceof Error ? err.message : String(err);
+        const fallbackNext = calcNextRunTimeSafe(r.cron_strategy, r.cron_expression, nowMs);
+        await this.env.DB.prepare(
+          "UPDATE backup_config SET last_status = 3, last_message = ?, next_run_time = ?, updated_at = ? WHERE id = ?"
+        )
+          .bind(errMsg, fallbackNext, now, r.id)
+          .run()
+          .catch(() => {});
+      }
       executed++;
     }
     return executed;

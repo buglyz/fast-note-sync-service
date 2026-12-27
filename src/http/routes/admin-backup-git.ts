@@ -11,7 +11,7 @@ import { UserService } from "../../services/user-service";
 import { StorageService } from "../../services/storage-service";
 import { BackupService } from "../../services/backup-service";
 import { GitSyncService } from "../../services/git-sync-service";
-import { getSyncHubStub } from "../../ws/sync-hub-do";
+import { getSyncHubStub, syncSchedulerViaDO } from "../../ws/sync-hub-do";
 import {
   isAdminUser,
   parseBodyOrQuery,
@@ -427,6 +427,7 @@ export function createAdminBackupGitRoutes(): Hono<{ Bindings: Env; Variables: A
         passwordMode: toNum(body.passwordMode, 0),
         passwordValue: String(body.passwordValue ?? ""),
       });
+      await syncSchedulerViaDO(c.env);
       return respond(c, Codes.Success.withData(data));
     } catch (e) {
       return respond(c, isAppCode(e) ? e : Codes.Failed.withDetails(String(e)));
@@ -438,6 +439,7 @@ export function createAdminBackupGitRoutes(): Hono<{ Bindings: Env; Variables: A
     const id = toNum(body.id, 0);
     if (id <= 0) return respond(c, Codes.ErrorInvalidParams);
     await new BackupService(c.env, c.get("config")).deleteConfig(c.get("user")!.uid, id);
+    await syncSchedulerViaDO(c.env);
     return respond(c, Codes.SuccessDelete);
   });
 
@@ -459,6 +461,7 @@ export function createAdminBackupGitRoutes(): Hono<{ Bindings: Env; Variables: A
     if (id <= 0) return respond(c, Codes.ErrorBackupExecuteIDReq);
     try {
       await new BackupService(c.env, c.get("config")).execute(c.get("user")!.uid, id);
+      await syncSchedulerViaDO(c.env);
       return respond(c, Codes.Success);
     } catch (e) {
       return respond(c, isAppCode(e) ? e : Codes.ErrorBackupTaskFailed.withDetails(String(e)));

@@ -13,11 +13,17 @@ import { matchWildcard, verifyPermissions } from "../lib/permission";
 import { decodeActionPayload } from "../lib/proto/decode";
 import { decodeWsEnvelope, encodeWsResponseToProtobuf } from "../lib/proto/envelope";
 import { parseUserToken } from "../lib/token";
-import { nowTimex } from "../lib/time";
+import { formatTimex, nowTimex } from "../lib/time";
 import { PROTOBUF_PREFIX, VAULT_FILE_MSG_TYPE, WSReceiveAction, WSSendAction } from "../lib/ws-actions";
 import { TokenService } from "../services/token-service";
 import { UserService } from "../services/user-service";
 import { ShareService } from "../services/share-service";
+import {
+  computeNextAlarmPlan,
+  MAINTENANCE_INTERVAL_MS,
+  runScheduledMaintenance,
+  type NextAlarmPlan,
+} from "../services/maintenance-service";
 import { runWsInterceptors } from "./interceptor";
 import { evictExpiredCaches } from "./pipeline";
 import {
@@ -64,16 +70,20 @@ import type {
 } from "./types";
 
 const textDecoder = new TextDecoder();
+const STORAGE_KEY_LAST_MAINTENANCE = "scheduler:lastMaintenanceMs";
+const STORAGE_KEY_LAST_ALARM_RUN = "scheduler:lastAlarmRunAt";
 
 /**
  * Cloudflare Durable Object 实时同步中心
- * 支持 WebSocket Hibernation API、多设备实时广播、JSON/Protobuf 双协议与 R2 分片传输
+ * 支持 WebSocket Hibernation API、多设备实时广播、JSON/Protobuf 双协议、R2 分片传输与 alarm 定时调度
  */
 export class SyncHubDO extends DurableObject<Env> {
   private readonly diffMergeByTrace = new Map<string, Map<string, number>>();
   private readonly uploadSessionsByUid = new Map<number, Map<string, UploadChunkSession>>();
   private readonly batchCache = new Map<string, SyncBatchEntry>();
   private readonly downloadCache = new Map<string, SyncDownloadEntry>();
+  private alarmBootstrapped = false;
+  private alarmRunning = false;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -125,6 +135,9 @@ export class SyncHubDO extends DurableObject<Env> {
 
       this.ctx.acceptWebSocket(server);
       server.serializeAttachment(meta);
+      if (!this.alarmBootstrapped && typeof this.ctx.waitUntil === "function") {
+        this.ctx.waitUntil(this.ensureAlarmBootstrapped());
+      }
 
       return new Response(null, { status: 101, webSocket: client });
     }
@@ -167,7 +180,112 @@ export class SyncHubDO extends DurableObject<Env> {
       return Response.json(this.getActiveTokenClients(uid));
     }
 
+    if (url.pathname === "/internal/scheduler/sync" && request.method === "POST") {
+      let nowMs: number | undefined;
+      try {
+        const raw = await request.text();
+        if (raw.trim()) {
+          const parsed = JSON.parse(raw) as { nowMs?: unknown };
+          if (typeof parsed.nowMs === "number" && Number.isFinite(parsed.nowMs)) {
+            nowMs = parsed.nowMs;
+          }
+        }
+      } catch {
+        // 忽略空 body 或非 JSON body
+      }
+      const plan = await this.syncAlarmSchedule(nowMs);
+      return Response.json({ ok: true, ...plan });
+    }
+
+    if (url.pathname === "/internal/scheduler/status" && request.method === "GET") {
+      const status = await this.getSchedulerStatus();
+      return Response.json(status);
+    }
+
     return new Response("Not Found", { status: 404 });
+  }
+
+  /**
+   * Cloudflare Durable Object Alarm 回调：按需精确执行计划备份与每日留存清理，零 Cron 配额占用
+   */
+  async alarm(): Promise<void> {
+    if (this.alarmRunning) return;
+    this.alarmRunning = true;
+
+    const nowMs = Date.now();
+    let cleanupRan = false;
+    try {
+      const lastMaintenanceMs =
+        (await this.ctx.storage?.get<number>(STORAGE_KEY_LAST_MAINTENANCE)) ?? 0;
+      const shouldRunCleanup =
+        lastMaintenanceMs <= 0 || nowMs - lastMaintenanceMs >= MAINTENANCE_INTERVAL_MS - 60_000;
+
+      const result = await runScheduledMaintenance(this.env, {
+        runCleanup: shouldRunCleanup,
+        nowMs,
+      });
+      cleanupRan = result.cleanupRan;
+    } finally {
+      try {
+        if (this.ctx.storage) {
+          if (cleanupRan) {
+            await this.ctx.storage.put(STORAGE_KEY_LAST_MAINTENANCE, nowMs);
+          }
+          await this.ctx.storage.put(STORAGE_KEY_LAST_ALARM_RUN, formatTimex(nowMs)!);
+        }
+        await this.syncAlarmSchedule(Date.now(), true);
+      } finally {
+        this.alarmRunning = false;
+      }
+    }
+  }
+
+  private async ensureAlarmBootstrapped(): Promise<void> {
+    if (this.alarmBootstrapped || !this.ctx.storage) return;
+    try {
+      await this.syncAlarmSchedule();
+      this.alarmBootstrapped = true;
+    } catch {
+      // 允许下次请求重试
+    }
+  }
+
+  private async syncAlarmSchedule(
+    nowMs: number = Date.now(),
+    forceSet = false
+  ): Promise<NextAlarmPlan> {
+    const storage = this.ctx.storage;
+    const lastMaintenanceMs = (await storage?.get<number>(STORAGE_KEY_LAST_MAINTENANCE)) ?? 0;
+    const plan = await computeNextAlarmPlan(this.env, { lastMaintenanceMs, nowMs });
+
+    if (storage) {
+      const currentAlarm = await storage.getAlarm();
+      if (forceSet || currentAlarm === null || Math.abs(currentAlarm - plan.nextAlarmMs) > 1000) {
+        await storage.setAlarm(plan.nextAlarmMs);
+      }
+      this.alarmBootstrapped = true;
+    }
+
+    return plan;
+  }
+
+  private async getSchedulerStatus(): Promise<Record<string, unknown>> {
+    const storage = this.ctx.storage;
+    if (!storage) {
+      return { alarmMs: null, alarmAt: null, lastMaintenanceMs: 0, lastAlarmRunAt: null };
+    }
+    const [alarmMs, lastMaintenanceMs, lastAlarmRunAt] = await Promise.all([
+      storage.getAlarm(),
+      storage.get<number>(STORAGE_KEY_LAST_MAINTENANCE),
+      storage.get<string>(STORAGE_KEY_LAST_ALARM_RUN),
+    ]);
+    return {
+      alarmMs: alarmMs ?? null,
+      alarmAt: formatTimex(alarmMs),
+      lastMaintenanceMs: lastMaintenanceMs ?? 0,
+      lastMaintenanceAt: formatTimex(lastMaintenanceMs),
+      lastAlarmRunAt: lastAlarmRunAt ?? null,
+    };
   }
 
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
@@ -733,6 +851,19 @@ export class SyncHubDO extends DurableObject<Env> {
 export function getSyncHubStub(env: Env): DurableObjectStub {
   const id = env.SYNC_HUB.idFromName("default");
   return env.SYNC_HUB.get(id);
+}
+
+/** 通知 SyncHubDO 重新计算并同步下一次 Durable Object alarm 调度时间 */
+export async function syncSchedulerViaDO(env: Env): Promise<boolean> {
+  try {
+    const stub = getSyncHubStub(env);
+    const resp = await stub.fetch("https://sync-hub/internal/scheduler/sync", {
+      method: "POST",
+    });
+    return resp.ok;
+  } catch {
+    return false;
+  }
 }
 
 /** 从 HTTP/MCP 路由向指定用户的所有在线 WS 客户端推送消息 */

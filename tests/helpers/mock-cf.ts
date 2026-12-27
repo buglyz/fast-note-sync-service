@@ -132,8 +132,13 @@ export function createMockR2(): R2Bucket {
   } as unknown as R2Bucket;
 }
 
-export function createMockEnv(): { env: Env; broadcasts: { uid: number; action: string; res: unknown }[] } {
+export function createMockEnv(): {
+  env: Env;
+  broadcasts: { uid: number; action: string; res: unknown }[];
+  schedulerSyncs: number;
+} {
   const broadcasts: { uid: number; action: string; res: unknown }[] = [];
+  const state = { schedulerSyncs: 0 };
   const fakeSyncHub = {
     idFromName: () => ({ toString: () => "default" }),
     get: () => ({
@@ -141,6 +146,10 @@ export function createMockEnv(): { env: Env; broadcasts: { uid: number; action: 
         const url = typeof input === "string" ? input : input.toString();
         if (url.includes("/internal/broadcast") && init?.body) {
           broadcasts.push(JSON.parse(String(init.body)));
+          return Response.json({ ok: true });
+        }
+        if (url.includes("/internal/scheduler/sync")) {
+          state.schedulerSyncs++;
           return Response.json({ ok: true });
         }
         if (url.includes("/internal/clients")) {
@@ -171,5 +180,11 @@ export function createMockEnv(): { env: Env; broadcasts: { uid: number; action: 
     PIPELINE_WINDOW_UP: "4",
     PIPELINE_WINDOW_DOWN: "2",
   };
-  return { env, broadcasts };
+  return {
+    env,
+    broadcasts,
+    get schedulerSyncs() {
+      return state.schedulerSyncs;
+    },
+  };
 }
