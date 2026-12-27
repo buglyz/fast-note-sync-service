@@ -11,7 +11,7 @@ import { UserService } from "../../services/user-service";
 import { StorageService } from "../../services/storage-service";
 import { BackupService } from "../../services/backup-service";
 import { GitSyncService } from "../../services/git-sync-service";
-import { getSyncHubStub, syncSchedulerViaDO } from "../../ws/sync-hub-do";
+import { getSyncHubStub, notifyGitConfigChangedViaDO, syncSchedulerViaDO } from "../../ws/sync-hub-do";
 import {
   isAdminUser,
   parseBodyOrQuery,
@@ -490,6 +490,11 @@ export function createAdminBackupGitRoutes(): Hono<{ Bindings: Env; Variables: A
         includeConfig: toBool(body.includeConfig),
         configSyncRules: Array.isArray(body.configSyncRules) ? body.configSyncRules.map(String) : [],
       });
+      await notifyGitConfigChangedViaDO(c.env, {
+        uid: c.get("user")!.uid,
+        configId: data.id,
+        removedOrDisabled: !data.isEnabled || data.delay <= 0,
+      });
       return respond(c, Codes.Success.withData(data));
     } catch (e) {
       return respond(c, isAppCode(e) ? e : Codes.Failed.withDetails(String(e)));
@@ -501,6 +506,11 @@ export function createAdminBackupGitRoutes(): Hono<{ Bindings: Env; Variables: A
     const id = toNum(body.id, 0);
     if (id <= 0) return respond(c, Codes.ErrorInvalidParams);
     await new GitSyncService(c.env, c.get("config")).deleteConfig(c.get("user")!.uid, id);
+    await notifyGitConfigChangedViaDO(c.env, {
+      uid: c.get("user")!.uid,
+      configId: id,
+      removedOrDisabled: true,
+    });
     return respond(c, Codes.SuccessDelete);
   });
 

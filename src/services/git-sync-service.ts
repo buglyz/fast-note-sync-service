@@ -1,5 +1,10 @@
 import type { AppConfig, Env } from "../types/env";
 import { Codes } from "../lib/code";
+import {
+  matchConfigSyncRules,
+  normalizeSettingGitPath,
+  sanitizeGitRepoPath,
+} from "../lib/git-rules";
 import { formatTimex, nowTimex } from "../lib/time";
 import { VaultService } from "./vault-service";
 import { normalizePager, type ListResult } from "./types";
@@ -65,10 +70,6 @@ function toBase64Utf8(content: string): string {
   let bin = "";
   for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
   return btoa(bin);
-}
-
-function normalizeGitPath(raw: string): string {
-  return raw.replace(/\\/g, "/").replace(/^\/+/, "").replace(/\/+/g, "/").trim();
 }
 
 function encodeRepoPath(repoPath: string): string {
@@ -278,7 +279,7 @@ export class GitSyncService {
       };
       const apiBase = `https://api.github.com/repos/${gh.owner}/${gh.repo}`;
 
-      // 1. 收集全部有效笔记与配置并规范化路径（去重、去掉前导斜杠防止 GitHub 422）
+      // 1. 收集全部有效笔记与命中 configSyncRules 的配置并做路径安全校验
       const notes = await this.env.DB.prepare(
         "SELECT path, content FROM note WHERE uid = ? AND vault_id = ? AND action != 'delete'"
       )
@@ -287,20 +288,31 @@ export class GitSyncService {
 
       const entryMap = new Map<string, string>();
       for (const n of notes.results ?? []) {
-        const cleanPath = normalizeGitPath(n.path);
+        const cleanPath = sanitizeGitRepoPath(n.path);
         if (cleanPath) entryMap.set(cleanPath, n.content);
       }
 
       if (cfg.include_config === 1) {
-        const settings = await this.env.DB.prepare(
-          "SELECT path, content FROM setting WHERE uid = ? AND vault_id = ? AND action != 'delete'"
-        )
-          .bind(uid, cfg.vault_id)
-          .all<{ path: string; content: string }>();
-        for (const s of settings.results ?? []) {
-          const rawPath = s.path.startsWith(".obsidian/") ? s.path : `.obsidian/${s.path}`;
-          const cleanPath = normalizeGitPath(rawPath);
-          if (cleanPath) entryMap.set(cleanPath, s.content);
+        let rules: string[] = [];
+        try {
+          const parsed = JSON.parse(cfg.config_sync_rules || "[]");
+          if (Array.isArray(parsed)) rules = parsed.map(String);
+        } catch {
+          rules = [];
+        }
+
+        if (rules.length > 0) {
+          const settings = await this.env.DB.prepare(
+            "SELECT path, content FROM setting WHERE uid = ? AND vault_id = ? AND action != 'delete'"
+          )
+            .bind(uid, cfg.vault_id)
+            .all<{ path: string; content: string }>();
+          for (const s of settings.results ?? []) {
+            const cleanPath = normalizeSettingGitPath(s.path);
+            if (cleanPath && matchConfigSyncRules(cleanPath, rules)) {
+              entryMap.set(cleanPath, s.content);
+            }
+          }
         }
       }
 
@@ -480,6 +492,74 @@ export class GitSyncService {
       ]);
       throw Codes.ErrorGitSyncValidateFailed.withDetails(msg);
     }
+  }
+
+  /**
+   * 按笔记库名查找启用了延迟自动同步（is_enabled = 1 且 delay > 0）的 Git 同步配置。
+   * 当 isSetting 为 true 且传入 changedPath 时，会进一步按 configSyncRules 过滤，避免 workspace.json 等未纳管配置频繁触发同步。
+   */
+  async findAutoSyncConfigsByVaultName(
+    uid: number,
+    vaultName: string,
+    isSetting: boolean,
+    changedPath?: string
+  ): Promise<{ configId: number; delaySec: number; vaultId: number }[]> {
+    if (!vaultName) return [];
+    const sql = isSetting
+      ? `SELECT g.id AS config_id, g.delay AS delay_sec, g.vault_id AS vault_id, g.config_sync_rules AS config_sync_rules
+         FROM git_sync_config g
+         INNER JOIN vault v ON v.id = g.vault_id AND v.uid = g.uid
+         WHERE g.uid = ? AND v.vault = ? AND v.is_deleted = 0
+           AND g.is_enabled = 1 AND g.delay > 0 AND g.include_config = 1`
+      : `SELECT g.id AS config_id, g.delay AS delay_sec, g.vault_id AS vault_id, '' AS config_sync_rules
+         FROM git_sync_config g
+         INNER JOIN vault v ON v.id = g.vault_id AND v.uid = g.uid
+         WHERE g.uid = ? AND v.vault = ? AND v.is_deleted = 0
+           AND g.is_enabled = 1 AND g.delay > 0`;
+
+    const rows = await this.env.DB.prepare(sql)
+      .bind(uid, vaultName)
+      .all<{ config_id: number; delay_sec: number; vault_id: number; config_sync_rules: string }>();
+
+    const normalizedSettingPath =
+      isSetting && changedPath ? normalizeSettingGitPath(changedPath) : null;
+
+    const matched: { configId: number; delaySec: number; vaultId: number }[] = [];
+    for (const r of rows.results ?? []) {
+      if (isSetting) {
+        let rules: string[] = [];
+        try {
+          const parsed = JSON.parse(r.config_sync_rules || "[]");
+          if (Array.isArray(parsed)) rules = parsed.map(String);
+        } catch {
+          rules = [];
+        }
+        if (rules.length === 0) continue;
+        if (normalizedSettingPath && !matchConfigSyncRules(normalizedSettingPath, rules)) {
+          continue;
+        }
+      }
+      matched.push({
+        configId: r.config_id,
+        delaySec: r.delay_sec,
+        vaultId: r.vault_id,
+      });
+    }
+    return matched;
+  }
+
+  /**
+   * 仅当配置仍然存在且处于启用状态时执行自动同步（供 Durable Object alarm 延迟触发调用）
+   */
+  async executeIfEnabled(uid: number, configId: number): Promise<boolean> {
+    const row = await this.env.DB.prepare(
+      "SELECT is_enabled FROM git_sync_config WHERE id = ? AND uid = ?"
+    )
+      .bind(configId, uid)
+      .first<{ is_enabled: number }>();
+    if (!row || row.is_enabled !== 1) return false;
+    await this.execute(uid, configId);
+    return true;
   }
 
   async getHistories(

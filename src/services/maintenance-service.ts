@@ -12,6 +12,16 @@ export const MAINTENANCE_INTERVAL_MS = 24 * 60 * 60 * 1000;
 /** 防止已到期或异常配置引起紧循环唤醒的最小闹钟延迟（5 秒） */
 export const MIN_ALARM_DELAY_MS = 5 * 1000;
 
+/** Git 变更防抖延迟闹钟的最小保护间隔（1 秒） */
+export const MIN_GIT_ALARM_DELAY_MS = 1000;
+
+export interface PendingGitSyncJob {
+  configId: number;
+  uid: number;
+  vaultId: number;
+  dueAtMs: number;
+}
+
 export interface MaintenanceRunResult {
   backupsExecuted: number;
   notesCleaned: number;
@@ -23,7 +33,9 @@ export interface MaintenanceRunResult {
 export interface NextAlarmPlan {
   nextAlarmMs: number;
   nextAlarmAt: string;
-  reason: "backup" | "maintenance";
+  reason: "git" | "backup" | "maintenance";
+  nextGitSyncMs: number | null;
+  nextGitSyncAt: string | null;
   nextBackupMs: number | null;
   nextBackupAt: string | null;
   nextMaintenanceMs: number;
@@ -73,11 +85,15 @@ export async function runScheduledMaintenance(
 }
 
 /**
- * 查询 D1 中已启用的最早计划备份时间，结合每日维护清理时间计算下一次 Durable Object alarm 触发点
+ * 综合待执行 Git 延迟任务、D1 已启用最早计划备份时间与每日留存清理周期，计算下一次 Durable Object alarm 触发点
  */
 export async function computeNextAlarmPlan(
   env: Env,
-  opts: { lastMaintenanceMs: number; nowMs?: number }
+  opts: {
+    lastMaintenanceMs: number;
+    pendingGitSyncs?: Record<string, PendingGitSyncJob>;
+    nowMs?: number;
+  }
 ): Promise<NextAlarmPlan> {
   const nowMs = opts.nowMs ?? Date.now();
   const minAllowedMs = nowMs + MIN_ALARM_DELAY_MS;
@@ -100,14 +116,30 @@ export async function computeNextAlarmPlan(
     nextBackupMs = null;
   }
 
+  let nextGitSyncMs: number | null = null;
+  for (const job of Object.values(opts.pendingGitSyncs ?? {})) {
+    if (!job || !Number.isFinite(job.dueAtMs)) continue;
+    if (nextGitSyncMs === null || job.dueAtMs < nextGitSyncMs) {
+      nextGitSyncMs = job.dueAtMs;
+    }
+  }
+
   let nextAlarmMs = nextMaintenanceMs;
-  let reason: "backup" | "maintenance" = "maintenance";
+  let reason: "git" | "backup" | "maintenance" = "maintenance";
 
   if (nextBackupMs !== null) {
     const clampedBackupMs = Math.max(nextBackupMs, minAllowedMs);
-    if (clampedBackupMs <= nextMaintenanceMs) {
+    if (clampedBackupMs <= nextAlarmMs) {
       nextAlarmMs = clampedBackupMs;
       reason = "backup";
+    }
+  }
+
+  if (nextGitSyncMs !== null) {
+    const clampedGitMs = Math.max(nextGitSyncMs, nowMs + MIN_GIT_ALARM_DELAY_MS);
+    if (clampedGitMs <= nextAlarmMs) {
+      nextAlarmMs = clampedGitMs;
+      reason = "git";
     }
   }
 
@@ -115,6 +147,8 @@ export async function computeNextAlarmPlan(
     nextAlarmMs,
     nextAlarmAt: formatTimex(nextAlarmMs)!,
     reason,
+    nextGitSyncMs,
+    nextGitSyncAt: formatTimex(nextGitSyncMs),
     nextBackupMs,
     nextBackupAt: formatTimex(nextBackupMs),
     nextMaintenanceMs,

@@ -14,7 +14,7 @@
 | 预编译前端 WebGUI & 分享页 | **Workers Static Assets**（`public/` 直接复用原版前端构建产物，动态注入 `API_URL`） |
 | 原生 MCP Server | StreamableHTTP (`/api/mcp`) + Legacy SSE (`/api/mcp/sse`)，含全部 26 个 Vault/Folder/Note/File 工具 |
 | 云存储备份 & Git 同步 | WebCrypto AWS SigV4 (S3/R2/OSS/MinIO) + WebDAV + `fflate` ZIP 打包 + GitHub REST API 原子提交 |
-| 后台定时任务 | **Durable Object `alarm()`（`SyncHubDO`）**（按需精准调度计划备份与每日留存清理，零 Cron Trigger 配额占用） |
+| 后台定时任务 | **Durable Object `alarm()`（`SyncHubDO`）**（按需精准调度计划备份、Git 变更防抖自动同步与每日留存清理，零 Cron Trigger 配额占用） |
 
 ---
 

@@ -18,11 +18,13 @@ import { PROTOBUF_PREFIX, VAULT_FILE_MSG_TYPE, WSReceiveAction, WSSendAction } f
 import { TokenService } from "../services/token-service";
 import { UserService } from "../services/user-service";
 import { ShareService } from "../services/share-service";
+import { GitSyncService } from "../services/git-sync-service";
 import {
   computeNextAlarmPlan,
   MAINTENANCE_INTERVAL_MS,
   runScheduledMaintenance,
   type NextAlarmPlan,
+  type PendingGitSyncJob,
 } from "../services/maintenance-service";
 import { runWsInterceptors } from "./interceptor";
 import { evictExpiredCaches } from "./pipeline";
@@ -72,6 +74,20 @@ import type {
 const textDecoder = new TextDecoder();
 const STORAGE_KEY_LAST_MAINTENANCE = "scheduler:lastMaintenanceMs";
 const STORAGE_KEY_LAST_ALARM_RUN = "scheduler:lastAlarmRunAt";
+const STORAGE_KEY_PENDING_GIT_SYNCS = "scheduler:pendingGitSyncs";
+const GIT_NO_CONFIG_CACHE_TTL_MS = 60 * 1000;
+
+const NOTE_MUTATION_ACTIONS = new Set<string>([
+  WSSendAction.NoteSyncModify,
+  WSSendAction.NoteSyncDelete,
+  WSSendAction.NoteSyncRename,
+]);
+
+const SETTING_MUTATION_ACTIONS = new Set<string>([
+  WSSendAction.SettingSyncModify,
+  WSSendAction.SettingSyncDelete,
+  WSSendAction.SettingSyncClear,
+]);
 
 /**
  * Cloudflare Durable Object 实时同步中心
@@ -82,6 +98,7 @@ export class SyncHubDO extends DurableObject<Env> {
   private readonly uploadSessionsByUid = new Map<number, Map<string, UploadChunkSession>>();
   private readonly batchCache = new Map<string, SyncBatchEntry>();
   private readonly downloadCache = new Map<string, SyncDownloadEntry>();
+  private readonly gitNoConfigCache = new Map<string, number>();
   private alarmBootstrapped = false;
   private alarmRunning = false;
 
@@ -150,6 +167,7 @@ export class SyncHubDO extends DurableObject<Env> {
         res: ResPayload;
       };
       this.broadcastRawToUser(body.uid, body.res, body.action);
+      await this.maybeScheduleGitSync(body.uid, body.res, body.action);
       return Response.json({ ok: true });
     }
 
@@ -197,6 +215,16 @@ export class SyncHubDO extends DurableObject<Env> {
       return Response.json({ ok: true, ...plan });
     }
 
+    if (url.pathname === "/internal/scheduler/git-config-changed" && request.method === "POST") {
+      const body = (await request.json().catch(() => ({}))) as {
+        uid?: number;
+        configId?: number;
+        removedOrDisabled?: boolean;
+      };
+      await this.handleGitConfigChanged(body);
+      return Response.json({ ok: true });
+    }
+
     if (url.pathname === "/internal/scheduler/status" && request.method === "GET") {
       const status = await this.getSchedulerStatus();
       return Response.json(status);
@@ -206,7 +234,7 @@ export class SyncHubDO extends DurableObject<Env> {
   }
 
   /**
-   * Cloudflare Durable Object Alarm 回调：按需精确执行计划备份与每日留存清理，零 Cron 配额占用
+   * Cloudflare Durable Object Alarm 回调：统一执行到期 Git 延迟同步、计划备份与每日留存清理，零 Cron 配额占用
    */
   async alarm(): Promise<void> {
     if (this.alarmRunning) return;
@@ -215,6 +243,17 @@ export class SyncHubDO extends DurableObject<Env> {
     const nowMs = Date.now();
     let cleanupRan = false;
     try {
+      // 1. 先摘除并执行已到期的 Git 延迟同步任务（先摘除再执行，避免失败死循环且允许同步期间新变更重新入队）
+      const dueGitJobs = await this.takeDueGitSyncJobs(nowMs);
+      if (dueGitJobs.length > 0) {
+        const config = await loadRuntimeConfig(this.env);
+        const gitSvc = new GitSyncService(this.env, config);
+        for (const job of dueGitJobs) {
+          await gitSvc.executeIfEnabled(job.uid, job.configId).catch(() => {});
+        }
+      }
+
+      // 2. 执行到期计划备份，并在达到 24 小时周期时顺带执行留存清理
       const lastMaintenanceMs =
         (await this.ctx.storage?.get<number>(STORAGE_KEY_LAST_MAINTENANCE)) ?? 0;
       const shouldRunCleanup =
@@ -240,6 +279,138 @@ export class SyncHubDO extends DurableObject<Env> {
     }
   }
 
+  private runBackground(task: Promise<unknown>): void {
+    const safe = task.catch(() => {});
+    if (typeof this.ctx.waitUntil === "function") {
+      this.ctx.waitUntil(safe);
+    }
+  }
+
+  private async loadPendingGitSyncs(): Promise<Record<string, PendingGitSyncJob>> {
+    const stored = await this.ctx.storage?.get<Record<string, PendingGitSyncJob>>(
+      STORAGE_KEY_PENDING_GIT_SYNCS
+    );
+    return stored ? { ...stored } : {};
+  }
+
+  private async takeDueGitSyncJobs(nowMs: number): Promise<PendingGitSyncJob[]> {
+    const storage = this.ctx.storage;
+    if (!storage) return [];
+    const pending = await this.loadPendingGitSyncs();
+    const due: PendingGitSyncJob[] = [];
+    let changed = false;
+
+    for (const [key, job] of Object.entries(pending)) {
+      if (!job || !Number.isFinite(job.dueAtMs)) {
+        delete pending[key];
+        changed = true;
+        continue;
+      }
+      // 允许 1 秒边缘唤醒误差
+      if (job.dueAtMs <= nowMs + 1000) {
+        due.push(job);
+        delete pending[key];
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      await storage.put(STORAGE_KEY_PENDING_GIT_SYNCS, pending);
+    }
+    return due;
+  }
+
+  private async handleGitConfigChanged(opts: {
+    uid?: number;
+    configId?: number;
+    removedOrDisabled?: boolean;
+  }): Promise<void> {
+    // 清除对应用户的无配置负缓存（或全量清空），保证新启用的配置立即生效
+    if (opts.uid && opts.uid > 0) {
+      const prefix = `${opts.uid}:`;
+      for (const key of Array.from(this.gitNoConfigCache.keys())) {
+        if (key.startsWith(prefix)) this.gitNoConfigCache.delete(key);
+      }
+    } else {
+      this.gitNoConfigCache.clear();
+    }
+
+    if (opts.removedOrDisabled && opts.configId && opts.configId > 0 && this.ctx.storage) {
+      const pending = await this.loadPendingGitSyncs();
+      const key = String(opts.configId);
+      if (key in pending) {
+        delete pending[key];
+        await this.ctx.storage.put(STORAGE_KEY_PENDING_GIT_SYNCS, pending);
+      }
+    }
+
+    await this.syncAlarmSchedule();
+  }
+
+  private async maybeScheduleGitSync(
+    uid: number,
+    res: ResPayload,
+    action: string,
+    nowMs: number = Date.now()
+  ): Promise<void> {
+    if (!uid || uid <= 0 || !this.ctx.storage) return;
+    const isNoteMutation = NOTE_MUTATION_ACTIONS.has(action);
+    const isSettingMutation = SETTING_MUTATION_ACTIONS.has(action);
+    if (!isNoteMutation && !isSettingMutation) return;
+
+    const vaultName = typeof res.vault === "string" ? res.vault.trim() : "";
+    if (!vaultName) return;
+
+    // 对于单个设置变更，提取 path 以便按 configSyncRules 精准过滤（如跳过 workspace.json）
+    const changedPath =
+      isSettingMutation &&
+      action !== WSSendAction.SettingSyncClear &&
+      res.data &&
+      typeof res.data === "object" &&
+      typeof (res.data as Record<string, unknown>).path === "string"
+        ? String((res.data as Record<string, unknown>).path)
+        : undefined;
+
+    const cacheKey = `${uid}:${vaultName}:${isSettingMutation ? 1 : 0}`;
+    const cachedUntil = this.gitNoConfigCache.get(cacheKey);
+    if (cachedUntil && nowMs < cachedUntil) {
+      return;
+    }
+
+    try {
+      const config = await loadRuntimeConfig(this.env);
+      const gitSvc = new GitSyncService(this.env, config);
+      const configs = await gitSvc.findAutoSyncConfigsByVaultName(
+        uid,
+        vaultName,
+        isSettingMutation,
+        changedPath
+      );
+
+      if (configs.length === 0) {
+        // 仅当不是因单条 changedPath 未命中规则时才写负缓存，避免误屏蔽同库下其他命中规则的配置
+        if (!changedPath) {
+          this.gitNoConfigCache.set(cacheKey, nowMs + GIT_NO_CONFIG_CACHE_TTL_MS);
+        }
+        return;
+      }
+
+      const pending = await this.loadPendingGitSyncs();
+      for (const item of configs) {
+        pending[String(item.configId)] = {
+          configId: item.configId,
+          uid,
+          vaultId: item.vaultId,
+          dueAtMs: nowMs + Math.max(1, item.delaySec) * 1000,
+        };
+      }
+      await this.ctx.storage.put(STORAGE_KEY_PENDING_GIT_SYNCS, pending);
+      await this.syncAlarmSchedule(nowMs);
+    } catch {
+      // Git 延迟调度失败不阻断同步主链路
+    }
+  }
+
   private async ensureAlarmBootstrapped(): Promise<void> {
     if (this.alarmBootstrapped || !this.ctx.storage) return;
     try {
@@ -255,8 +426,15 @@ export class SyncHubDO extends DurableObject<Env> {
     forceSet = false
   ): Promise<NextAlarmPlan> {
     const storage = this.ctx.storage;
-    const lastMaintenanceMs = (await storage?.get<number>(STORAGE_KEY_LAST_MAINTENANCE)) ?? 0;
-    const plan = await computeNextAlarmPlan(this.env, { lastMaintenanceMs, nowMs });
+    const [lastMaintenanceMs, pendingGitSyncs] = await Promise.all([
+      storage?.get<number>(STORAGE_KEY_LAST_MAINTENANCE),
+      this.loadPendingGitSyncs(),
+    ]);
+    const plan = await computeNextAlarmPlan(this.env, {
+      lastMaintenanceMs: lastMaintenanceMs ?? 0,
+      pendingGitSyncs,
+      nowMs,
+    });
 
     if (storage) {
       const currentAlarm = await storage.getAlarm();
@@ -272,19 +450,30 @@ export class SyncHubDO extends DurableObject<Env> {
   private async getSchedulerStatus(): Promise<Record<string, unknown>> {
     const storage = this.ctx.storage;
     if (!storage) {
-      return { alarmMs: null, alarmAt: null, lastMaintenanceMs: 0, lastAlarmRunAt: null };
+      return {
+        alarmMs: null,
+        alarmAt: null,
+        lastMaintenanceMs: 0,
+        lastAlarmRunAt: null,
+        pendingGitSyncCount: 0,
+        pendingGitSyncs: [],
+      };
     }
-    const [alarmMs, lastMaintenanceMs, lastAlarmRunAt] = await Promise.all([
+    const [alarmMs, lastMaintenanceMs, lastAlarmRunAt, pendingGitSyncs] = await Promise.all([
       storage.getAlarm(),
       storage.get<number>(STORAGE_KEY_LAST_MAINTENANCE),
       storage.get<string>(STORAGE_KEY_LAST_ALARM_RUN),
+      this.loadPendingGitSyncs(),
     ]);
+    const pendingList = Object.values(pendingGitSyncs);
     return {
       alarmMs: alarmMs ?? null,
       alarmAt: formatTimex(alarmMs),
       lastMaintenanceMs: lastMaintenanceMs ?? 0,
       lastMaintenanceAt: formatTimex(lastMaintenanceMs),
       lastAlarmRunAt: lastAlarmRunAt ?? null,
+      pendingGitSyncCount: pendingList.length,
+      pendingGitSyncs: pendingList,
     };
   }
 
@@ -432,12 +621,14 @@ export class SyncHubDO extends DurableObject<Env> {
       },
       broadcastResponse: (codeObj: AppCode, excludeSelf: boolean, action: string) => {
         if (!meta.isAuth || meta.uid <= 0) return;
+        const payload = codeObj.toRes(meta.lang);
         this.broadcastRawToUser(
           meta.uid,
-          codeObj.toRes(meta.lang),
+          payload,
           action,
           excludeSelf ? ws : undefined
         );
+        this.runBackground(this.maybeScheduleGitSync(meta.uid, payload, action));
       },
       sendBinaryFrame: (frame: Uint8Array) => {
         try {
@@ -859,6 +1050,24 @@ export async function syncSchedulerViaDO(env: Env): Promise<boolean> {
     const stub = getSyncHubStub(env);
     const resp = await stub.fetch("https://sync-hub/internal/scheduler/sync", {
       method: "POST",
+    });
+    return resp.ok;
+  } catch {
+    return false;
+  }
+}
+
+/** 通知 SyncHubDO Git 同步配置已新增/更新/删除（刷新缓存并清理已停用或删除的待同步队列） */
+export async function notifyGitConfigChangedViaDO(
+  env: Env,
+  opts: { uid: number; configId?: number; removedOrDisabled?: boolean }
+): Promise<boolean> {
+  try {
+    const stub = getSyncHubStub(env);
+    const resp = await stub.fetch("https://sync-hub/internal/scheduler/git-config-changed", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(opts),
     });
     return resp.ok;
   } catch {

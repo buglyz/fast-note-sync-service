@@ -373,6 +373,21 @@ export function createFileSettingRoutes(): Hono<{ Bindings: Env; Variables: AppV
         newPath,
         newPathHash: String(body.newPathHash ?? ""),
       });
+      await broadcastToUserViaDO(
+        c.env,
+        user.uid,
+        Codes.Success.withData({
+          vault,
+          path: newSetting.path,
+          pathHash: newSetting.pathHash,
+          content: newSetting.content,
+          contentHash: newSetting.contentHash,
+          ctime: newSetting.ctime,
+          mtime: newSetting.mtime,
+          lastTime: newSetting.lastTime,
+        }).withVault(vault),
+        WSSendAction.SettingSyncModify
+      );
       return respond(c, Codes.SuccessUpdate.withData(serializeSettingDTO(newSetting)));
     } catch (e) {
       return respond(c, isAppCode(e) ? e : Codes.Failed.withDetails(String(e)));
