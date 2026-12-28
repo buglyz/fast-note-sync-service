@@ -10,6 +10,7 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
+    "test:smoke": "node scripts/smoke-workerd.mjs",
     "db:migrate:local": "wrangler d1 migrations apply fast-note-sync-db --local",
     "db:migrate:remote": "wrangler d1 migrations apply fast-note-sync-db --remote"
   },
