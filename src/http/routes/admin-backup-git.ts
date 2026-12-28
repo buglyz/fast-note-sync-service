@@ -1,11 +1,9 @@
 import { Hono } from "hono";
 import {
   saveRuntimeOverrides,
-  SERVER_BUILD_TIME,
-  SERVER_GIT_TAG,
-  SERVER_VERSION,
   type Env,
 } from "../../types/env";
+import { resolveServerVersionInfo } from "../../lib/version";
 import { Codes } from "../../lib/code";
 import { UserService } from "../../services/user-service";
 import { StorageService } from "../../services/storage-service";
@@ -42,7 +40,7 @@ export function createAdminBackupGitRoutes(): Hono<{ Bindings: Env; Variables: A
       Codes.Success.withData({
         status: dbOk ? "ok" : "degraded",
         runtime: "cloudflare-workers",
-        version: SERVER_VERSION,
+        version: resolveServerVersionInfo(c.env).version,
       })
     );
   });
@@ -50,12 +48,7 @@ export function createAdminBackupGitRoutes(): Hono<{ Bindings: Env; Variables: A
   router.get("/version", (c) => {
     return respond(
       c,
-      Codes.Success.withData({
-        version: SERVER_VERSION,
-        gitTag: SERVER_GIT_TAG,
-        buildTime: SERVER_BUILD_TIME,
-        changelog: "Cloudflare Workers TypeScript edition",
-      })
+      Codes.Success.withData(resolveServerVersionInfo(c.env))
     );
   });
 

@@ -1,5 +1,6 @@
 import type { MiddlewareHandler } from "hono";
-import { buildConfigFromEnv, loadRuntimeConfig, SERVER_VERSION, type Env } from "../types/env";
+import { buildConfigFromEnv, loadRuntimeConfig, type Env } from "../types/env";
+import { resolveServerVersionInfo } from "../lib/version";
 import { Codes, isAppCode } from "../lib/code";
 import { isWebGUIClient, matchWildcard, verifyPermissions, verifyVaultAccess } from "../lib/permission";
 import { parseUserToken } from "../lib/token";
@@ -51,7 +52,7 @@ export const baseMiddleware: MW = async (c, next) => {
   c.set("traceId", traceId);
   c.header("X-Trace-ID", traceId);
   c.header("X-App-Name", "fast-note-sync-service");
-  c.header("X-App-Version", SERVER_VERSION);
+  c.header("X-App-Version", resolveServerVersionInfo(c.env).version);
   // 基础安全响应头
   c.header("X-Content-Type-Options", "nosniff");
   c.header("X-Frame-Options", "SAMEORIGIN");

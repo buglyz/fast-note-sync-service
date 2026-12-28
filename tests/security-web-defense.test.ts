@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { createApp } from "../src/index";
 import { createMockEnv } from "./helpers/mock-cf";
 import { buildConfigFromEnv, loadRuntimeConfig, type Env } from "../src/types/env";
@@ -183,5 +183,30 @@ describe("批次一安全回归：密钥持久化、Web 防护、SSRF 与 ReDoS�
     const evilPath = ".obsidian/" + "a/".repeat(40) + "miss.json";
     expect(matchConfigSyncRules(evilPath, [evilRule])).toBe(false);
     expect(Date.now() - t0).toBeLessThan(100);
+  });
+
+  it("Workers 全局作用域约束：导入入口与 env 模块时不调用 crypto 随机 API，请求阶段再惰性生成", async () => {
+    vi.resetModules();
+    const getRandomValuesSpy = vi.spyOn(crypto, "getRandomValues");
+    const randomUUIDSpy = vi.spyOn(crypto, "randomUUID");
+    try {
+      const envMod = await import("../src/types/env");
+      await import("../src/index");
+      expect(getRandomValuesSpy).not.toHaveBeenCalled();
+      expect(randomUUIDSpy).not.toHaveBeenCalled();
+
+      const { env } = createMockEnv();
+      const noSecretEnv: Env = { ...env, AUTH_TOKEN_KEY: "", SHARE_TOKEN_KEY: "" };
+      const cfgA = envMod.buildConfigFromEnv(noSecretEnv);
+      const cfgB = envMod.buildConfigFromEnv(noSecretEnv);
+      expect(cfgA.security.authTokenKey).toMatch(/^[a-f0-9]{64}$/);
+      expect(cfgA.security.shareTokenKey).toMatch(/^[a-f0-9]{64}$/);
+      expect(cfgA.security.authTokenKey).toBe(cfgB.security.authTokenKey);
+      expect(cfgA.security.shareTokenKey).toBe(cfgB.security.shareTokenKey);
+      expect(getRandomValuesSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      getRandomValuesSpy.mockRestore();
+      randomUUIDSpy.mockRestore();
+    }
   });
 });

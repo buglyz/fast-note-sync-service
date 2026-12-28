@@ -1,5 +1,6 @@
 import { Hono } from "hono";
-import { SERVER_VERSION, type Env } from "../../types/env";
+import type { Env } from "../../types/env";
+import { resolveServerVersionInfo } from "../../lib/version";
 import { Codes } from "../../lib/code";
 import { base64ToBytes, bytesToBase64 } from "../../lib/encoding";
 import { verifyPermissions, verifyVaultAccess } from "../../lib/permission";
@@ -445,7 +446,10 @@ async function handleJsonRpc(c: AppContext, req: JsonRpcRequest): Promise<Record
       result: {
         protocolVersion: "2025-03-26",
         capabilities: { tools: { listChanged: false } },
-        serverInfo: { name: "fast-note-sync-service", version: SERVER_VERSION },
+        serverInfo: {
+          name: "fast-note-sync-service",
+          version: resolveServerVersionInfo(c.env).version,
+        },
       },
     };
   }

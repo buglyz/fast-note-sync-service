@@ -1,4 +1,10 @@
-import type { Fetcher, R2Bucket, D1Database, DurableObjectNamespace } from "@cloudflare/workers-types";
+import type {
+  Fetcher,
+  R2Bucket,
+  D1Database,
+  DurableObjectNamespace,
+  WorkerVersionMetadata,
+} from "@cloudflare/workers-types";
 
 /** Cloudflare Workers 绑定环境变量 */
 export interface Env {
@@ -6,6 +12,7 @@ export interface Env {
   BUCKET: R2Bucket;
   SYNC_HUB: DurableObjectNamespace;
   ASSETS?: Fetcher;
+  CF_VERSION_METADATA?: WorkerVersionMetadata;
 
   RUN_MODE?: string;
   AUTH_TOKEN_KEY?: string;
@@ -126,8 +133,22 @@ function parseIntSafe(v: string | undefined, fallback: number): number {
   return Number.isFinite(n) ? n : fallback;
 }
 
-const FALLBACK_ISOLATE_AUTH_KEY = generateRandomSecretHex();
-const FALLBACK_ISOLATE_SHARE_KEY = generateRandomSecretHex();
+let fallbackIsolateAuthKey: string | null = null;
+let fallbackIsolateShareKey: string | null = null;
+
+function getFallbackIsolateAuthKey(): string {
+  if (!fallbackIsolateAuthKey) {
+    fallbackIsolateAuthKey = generateRandomSecretHex();
+  }
+  return fallbackIsolateAuthKey;
+}
+
+function getFallbackIsolateShareKey(): string {
+  if (!fallbackIsolateShareKey) {
+    fallbackIsolateShareKey = generateRandomSecretHex();
+  }
+  return fallbackIsolateShareKey;
+}
 
 function generateRandomSecretHex(): string {
   const bytes = new Uint8Array(32);
@@ -324,9 +345,9 @@ export function buildConfigFromEnv(env: Env): AppConfig {
       gitEmail: "sync@fastnotesync.local",
     },
     security: {
-      authTokenKey: env.AUTH_TOKEN_KEY?.trim() || FALLBACK_ISOLATE_AUTH_KEY,
+      authTokenKey: env.AUTH_TOKEN_KEY?.trim() || getFallbackIsolateAuthKey(),
       tokenExpiry: env.TOKEN_EXPIRY || "365d",
-      shareTokenKey: env.SHARE_TOKEN_KEY?.trim() || FALLBACK_ISOLATE_SHARE_KEY,
+      shareTokenKey: env.SHARE_TOKEN_KEY?.trim() || getFallbackIsolateShareKey(),
       shareTokenExpiry: env.SHARE_TOKEN_EXPIRY || "30d",
       webguiLoginTokenExpiry: env.WEBGUI_LOGIN_TOKEN_EXPIRY || "7d",
       webguiLoginTokenBindIp: parseBool(env.WEBGUI_LOGIN_TOKEN_BIND_IP, false),

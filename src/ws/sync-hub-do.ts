@@ -2,12 +2,10 @@ import { DurableObject } from "cloudflare:workers";
 import {
   clampPipelineWindow,
   loadRuntimeConfig,
-  SERVER_BUILD_TIME,
-  SERVER_GIT_TAG,
-  SERVER_VERSION,
   type AppConfig,
   type Env,
 } from "../types/env";
+import { resolveServerVersionInfo } from "../lib/version";
 import { AppCode, Codes, isAppCode, type ResPayload } from "../lib/code";
 import { matchWildcard, verifyPermissions, verifyVaultAccess } from "../lib/permission";
 import { toSafeAppCode } from "../lib/security";
@@ -1021,10 +1019,11 @@ export class SyncHubDO extends DurableObject<Env> {
         .listSharedNotePaths(userEntity.uid)
         .catch(() => [] as string[]);
 
+      const ver = resolveServerVersionInfo(this.env);
       const authData: Record<string, unknown> = {
-        version: SERVER_VERSION,
-        gitTag: SERVER_GIT_TAG,
-        buildTime: SERVER_BUILD_TIME,
+        version: ver.version,
+        gitTag: ver.gitTag,
+        buildTime: ver.buildTime,
         changelog: "",
         paths: sharedPaths,
       };
@@ -1083,11 +1082,12 @@ export class SyncHubDO extends DurableObject<Env> {
     ctx.saveMeta();
     this.diffMergeByTrace.set(ctx.meta.traceId, new Map());
 
+    const ver = resolveServerVersionInfo(this.env);
     ctx.toResponse(
       Codes.Success.withData({
         githubAvailable: false,
         versionIsNew: false,
-        versionNewName: SERVER_VERSION,
+        versionNewName: ver.version,
         versionNewLink: "",
         versionNewChangelog: "",
         versionNewChangelogContent: "",

@@ -3,6 +3,15 @@ main = "src/index.ts"
 compatibility_date = "2025-04-01"
 compatibility_flags = ["nodejs_compat"]
 
+# Cloudflare Workers Builds 自动注入 Git Commit/构建时间（本地 wrangler dev 不改写受控文件）
+[build]
+command = "node scripts/gen-build-info.mjs"
+watch_dir = "scripts"
+
+# 运行时版本元数据绑定（兜底提供部署版本 ID 与精确上传时间）
+[version_metadata]
+binding = "CF_VERSION_METADATA"
+
 # 预编译 WebGUI 与分享页静态资源（直接复用原版 frontend/）
 [assets]
 directory = "./public"
